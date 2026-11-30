@@ -4,333 +4,147 @@
 
 [Documentation](README.md) · [Project home](../../README.md)
 
-This page records the complete CPU/CUDA workflow measurement first, followed by historical stage measurements. Each table identifies its input, timing boundary and reference. Results from different sections should not be added together.
+This page reports the end-to-end v0.4.0 CPU/CUDA benchmark first, followed by historical per-stage measurements from v0.1.0–v0.3.0. Each section specifies its dataset, timing scope, and reference; timings across different sections are not additive.
 
-## Reading the measurements
+## How to read these numbers
 
-Complete process time includes startup and I/O; internal stage timers cover less work. First compilation, warm caches and cached stage outputs are different conditions. Host RSS and GPU allocation are reported separately. Ratios against FSL include differences in output sets, scheduling and implementation, as detailed below.
+- **Process vs. stage timing**: End-to-end wall time includes Python startup, imports, I/O, QA, and `m2m` publication; internal stage timers measure only their own work.
+- **Cache state**: Cold JIT compilation, warm caches, and cached stage outputs represent distinct conditions and are noted per table.
+- **Memory metrics**: Host RSS and GPU memory allocation are reported separately. RSS is sampled across the process tree and may double-count shared pages; GPU allocation includes CUDA context and allocator caches.
+- **FSL comparisons**: Ratios against FSL reflect differences in parallelization, output sets, and implementation details described in each section.
 
 ## 2026-10-14: v0.4.0 end-to-end comparison
 
-The CPU, CUDA, published-release and FSL comparisons used the same private HCP input on one Linux server. The measured computational source is included in v0.4.0. Algorithm and device changes are described in the [release notes](RELEASE_NOTES_v0.4.0.md).
+All four runs used the same private HCP single-shell dataset on one Linux server (Intel Xeon Gold 6230, NVIDIA RTX 2080 Ti, pinned to 8 physical CPU cores, at most 8 Numba/worker threads, BLAS/OMP/MKL set to 1):
 
-The input was `145x174x145x108` float32 DWI at 1.25 mm, with 18 exact b=0
-volumes, 90 b≈1000 volumes, identical gradients and gradient-nonlinearity data,
-and the same CHARM T1/segmentation seed at `260x311x260`, 0.7 mm.
-Each path ran nomoco plus nonlinear registration, native QA and m2m tensor
-publication, with FEM off. The Python paths also ran all project aggregate QA.
-The host used a Xeon Gold 6230 and RTX 2080 Ti, with an eight-physical-core
-affinity budget, at most eight Numba/workers, and BLAS/OMP/MKL limited to one.
-
-Each Python row is one normal warm-cache sample in a new process with fresh
-outputs and zero JIT cache saves; all computation stages completed without
-artifact cache hits. FSL completed one native run without JIT. OS input caches
-were not cleared. Probe/first-compilation samples are excluded. Wall time
-includes startup, imports, computation, I/O, QA and publication; seed copying
-and subsequent comparison are outside it. CPU execution completed with imports
-of the optional GPU modules blocked; GPU execution used FP64 Hessian assembly
-and the PPD GPU backend. PPD sampling retained float32 checkpoints; Jacobian
-and matrix operations used float64.
+- **Input**: `145×174×145×108` `float32` DWI (1.25 mm; 18 exact `b=0` and 90 `b≈1000` volumes), identical gradients and `grad_dev`, and a `260×311×260` (0.7 mm) CHARM T1/segmentation directory.
+- **Workflow**: `nomoco` preprocessing, nonlinear T1 registration, native QA, and `m2m` tensor publication (FEM disabled). Python runs also executed full project aggregate QA.
+- **Measurement conditions**: One warm-cache run per configuration in a fresh process and clean output directory, with no stage-cache hits and no JIT cache writes (OS page caches kept warm; first-compilation runs excluded). Seed copying and post-run comparison were outside the timer. CPU ran with optional GPU imports blocked; CUDA ran with `float64` Hessian assembly and the CuPy PPD backend (`float32` sampling/displacement checkpoints, `float64` Jacobian and matrix math).
 
 | Implementation | Complete wall time | Peak process-tree RSS | Peak GPU allocation |
 | --- | ---: | ---: | ---: |
-| v0.4.0 CPU | 205.451992 s | 6.497955 GiB | none |
-| v0.4.0 GPU | 163.341718 s | 6.723415 GiB | 8.833985 GiB |
-| Published v0.3.0 CPU | 564.406214 s | 25.468868 GiB | none |
-| SimNIBS 4.6 / FSL 6.0.4 subscripts | 1290.072619 s | 3.794250 GiB | none |
+| v0.4.0 CPU | 205.452 s | 6.498 GiB | — |
+| v0.4.0 CUDA | 163.342 s | 6.723 GiB | 8.834 GiB |
+| Published v0.3.0 CPU | 564.406 s | 25.469 GiB | — |
+| SimNIBS 4.6 / FSL 6.0.4 subscripts | 1290.073 s | 3.794 GiB | — |
 
-Observed wall-time ratios were 2.747/3.455 for published v0.3.0 versus the
-v0.4.0 CPU/GPU, with time reduced by 63.599%/71.060% and host RSS reduced
-by 74.487%/73.601%. Ratios were 6.279/7.898 for FSL versus v0.4.0 CPU/GPU,
-and 1.258 for v0.4.0 CPU versus GPU. FSL used less host memory: v0.4.0 CPU/GPU
-RSS peaks were about 71%/77% higher than FSL's. RSS was sampled across the
-owned process tree every 0.2 s and can count shared pages more than once.
-GPU allocation was sampled every 0.5 s and includes context/allocator caches;
-it is separate from host RSS. These peaks are not minimum memory requirements.
+Key observations from this run:
 
-The published baseline used the archived v0.3.0 wheel, SHA256
-`bbcc959280de4b1405a4d17697ef9f097b89f67222b8804c36cee0b9198e9493`,
-with all 41 package Python files matching the wheel and local tag commit
-`b71d320a5095efb95f3547ac8648f5fa5de7bd19`. Shared input hashes agreed.
-v0.4.0 uses corrected/physical/stable geometry, whereas the published
-baseline and FSL retain their earlier coordinate/PPD behavior. Algorithm fixes
-are part of the cross-version change; these ratios do not establish pure
-hardware acceleration or numerical equivalence between the workflows.
+- **vs. v0.3.0 CPU**: v0.4.0 CPU and CUDA ran **2.75×** and **3.46×** faster (wall time reduced by 63.6% and 71.1%), while peak host RSS dropped by 74.5% and 73.6%. The v0.3.0 baseline used the archived wheel (`SHA256: bbcc959280de4b1405a4d17697ef9f097b89f67222b8804c36cee0b9198e9493`, tag commit `b71d320a5095efb95f3547ac8648f5fa5de7bd19`). Note that v0.4.0 also introduced corrected physical coordinate and PPD defaults (see [Release notes](RELEASE_NOTES_v0.4.0.md)).
+- **vs. FSL 6.0.4**: v0.4.0 CPU and CUDA ran **6.28×** and **7.90×** faster, while FSL used less host memory (v0.4.0 CPU/CUDA peak RSS was ~71%/77% higher). The FSL driver sourced the official preprocessing and registration subscripts with native `--gradnonlin`, skipped `nii2msh` visual mesh export, and ran mostly single-threaded within the 8-core budget, whereas Python runs produced additional aggregate QA, validity/PPD diagnostics, and dense Jacobian outputs.
+- **CPU vs. CUDA**: CUDA ran **1.26×** faster overall, with 61 of 64 numerical outputs byte-identical (identical dense fields, spline coefficients, masks, and LM records). Brain-tensor relative L2 difference was `1.8693e-9`; P99 `V1` axial-angle difference across non-degenerate anisotropic voxels (`FA > 0.1`, relative principal-eigenvalue gap `> 1e-5`, sign-invariant) was `1.2074e-6` degrees.
+- **Raw-space agreement**: Against v0.3.0, mask Dice was `1.0`, common-mask FA/SSE were exact, and tensor relative L2 was `6.46e-17`. Against FSL, mask Dice was `0.9961145`, and common-mask tensor / FA / SSE relative L2 differences were `6.2193e-7` / `5.2792e-7` / `5.0044e-6`.
 
-The FSL driver sourced the original official preprocessing/registration
-subscripts and supplied native `--gradnonlin` to both WLS fits. It skipped
-`nii2msh` visual mesh export, retained intermediates, and included native
-FA/V1, formal-fit and raw-fit FA/SSE QA and tensor publication. It did not add project
-aggregate QA, validity/PPD diagnostics, transaction manifests, or extra dense
-FNIRT field/Jacobian outputs. Native FSL often used one core within the same
-eight-core budget. These output and scheduling differences qualify the ratios.
+### Stage breakdown
 
-In raw space, v0.4.0/v0.3.0 mask Dice was 1, common-mask FA/SSE values were
-exact, and tensor relative L2 was `6.46e-17`. v0.4.0/FSL mask Dice was
-`0.9961145`; common-mask tensor/FA/SSE relative L2 was
-`6.2193e-7 / 5.2792e-7 / 5.0044e-6`, using the reference as denominator.
-v0.4.0 CPU/GPU had 61 of 64 artifacts byte-identical, with identical dense
-fields, coefficients, masks and LM records. Brain tensor relative L2 was
-`1.8693e-9`; healthy V1 axial-angle P99 was `1.2074e-6` degrees (both FA>0.1,
-`(lambda_max-lambda_second)/max(abs(lambda))>1e-5`; vector signs ignored).
-Final output grids agreed and inspected products were finite. Unconstrained
-WLS still permits negative spectra and FA>1; this is not
-an all-positive-semidefinite tensor claim or final FSL equivalence claim.
+Stage timings below come from the same runs above and include per-stage output checks; the remaining overhead covers process startup, imports, and outer orchestration.
 
-### Complete-run stage times
-
-These stage times come from the same completed runs in the table above. They
-include each stage's output checks; nested FNIRT/PPD timers must not be added
-again. The remaining outer boundary is complete wall time minus the six stages
-and includes startup, imports and work outside the recorded stages.
-
-| Stage | Published v0.3.0 CPU | v0.4.0 CPU | v0.4.0 GPU |
+| Stage | Published v0.3.0 CPU | v0.4.0 CPU | v0.4.0 CUDA |
 | --- | ---: | ---: | ---: |
 | Raw DTI QA preparation and fit | 52.880 s | 20.021 s | 19.645 s |
-| Nomoco and final fit | 69.704 s | 12.456 s | 12.354 s |
+| `nomoco` and final fit | 69.704 s | 12.456 s | 12.354 s |
 | T1 affine registration and QA | 49.620 s | 27.029 s | 26.320 s |
-| FNIRT, PPD and nonlinear outputs | 361.763 s | 121.131 s | 80.543 s |
+| FNIRT, PPD, and nonlinear outputs | 361.763 s | 121.131 s | 80.543 s |
 | Aggregate QA | 17.437 s | 11.414 s | 10.928 s |
-| m2m tensor publication | 0.835 s | 0.889 s | 0.876 s |
-| Remaining outer boundary | 12.167 s | 12.513 s | 12.674 s |
-| Complete wall time | **564.406 s** | **205.452 s** | **163.342 s** |
+| `m2m` tensor publication | 0.835 s | 0.889 s | 0.876 s |
+| Startup and remaining overhead | 12.167 s | 12.513 s | 12.674 s |
+| **Complete wall time** | **564.406 s** | **205.452 s** | **163.342 s** |
 
-Native FSL's coarse integer-second markers give approximately 333 s for raw
-preprocessing and 957 s for T1 affine/FNIRT/PPD/native QA together. That run
-has no separately measured stage times matching the finer Python rows.
+Native FSL's coarse timestamps report ~333 s for raw preprocessing and ~957 s for T1 affine/FNIRT/PPD/native QA combined. Raw benchmark logs are archived locally under `benchmark-v040-comparison-20261014`.
 
-Evidence is retained in the local `benchmark-v040-comparison-20261014` archive.
-Each configuration has one warm-cache sample. Cold-start, other acquisitions, other platforms and FEM were not measured in this comparison.
+## Historical stage measurements (v0.1.0–v0.3.0)
 
-## Historical stage measurements
+The measurements below were collected during v0.1.0–v0.3.0 development on their respective fixtures and are kept for stage-level reference.
 
-The following results were collected during v0.1.0–v0.3.0 development. They retain their original fixtures and runtime settings. They are stage measurements, not new measurements of the current release.
+### Raw-DWI preprocessing
 
-## Raw-DWI preprocessing
+#### `nomoco` on HCP `b0 + b1000`
 
-### `nomoco` workflow on HCP b0+b1000
-
-The private input contained 108 volumes on a `145x174x145` grid. Both
-implementations used the same b0-normalized b-values and b-vectors. The Python
-CLI used eight worker processes with one BLAS thread per worker; the reference
-used the unmodified SimNIBS 4.6 `--prepro --nomoco --keepstuff` path.
+Private input: 108 volumes on a `145×174×145` grid, 8 worker processes (1 BLAS thread each) vs. unmodified SimNIBS 4.6 `--prepro --nomoco --keepstuff`.
 
 | Implementation and input | Execution | Wall time | CPU utilization | Peak RSS |
 | --- | ---: | ---: | ---: | ---: |
-| dwi2cond-xp, validated `.nii` mmap | 8 workers | 18.82 s | 306% | 1,770,256 KiB |
-| dwi2cond-xp, `.nii.gz` single decode | 8 workers | 52.92 s | 170% | 4,791,436 KiB |
+| `dwi2cond-xp`, validated `.nii` mmap | 8 workers | 18.82 s | 306% | 1,770,256 KiB |
+| `dwi2cond-xp`, `.nii.gz` single decode | 8 workers | 52.92 s | 170% | 4,791,436 KiB |
 | SimNIBS 4.6 / FSL 6.0.4 | 1 process | 257.30 s | 99% | 3,167,907,840 bytes |
 
-The wall-time ratios were `13.67x` for the validated uncompressed
-input and `4.86x` for gzip input. The uncompressed path required a canonical,
-finite, nonnegative float32 NIfTI and scanned it in z-blocks before mmap use.
-The gzip path decoded once to an uncompressed fitting image and then shared
-that image among workers. The two Python paths produced bitwise-identical b0,
-mask, brain, tensor, FA, SSE, and validity arrays. The input encoding and
-retained-intermediate difference is therefore part of the timing boundary.
+Both Python paths produced bitwise-identical outputs (`13.67×` and `4.86×` wall-time ratios vs. FSL; FSL input compression was not controlled in this early test). Against FSL, brain-mask Dice was `0.993205660`, and within the 877,892 shared-mask voxels, tensor / FA / SSE relative L2 errors were `6.4647e-6` / `6.9847e-6` / `3.5067e-5`.
 
-The reference input encoding was not fixed in this historical measurement.
-The `13.67x`/`4.86x` ratios therefore remain planning observations, not controlled
-comparisons of identical input encodings.
+#### Legacy correction
 
-Against FSL, brain-mask Dice was `0.993205660`. Within the 877,892 voxels
-shared by both masks, tensor, FA, and SSE relative L2 errors were
-`6.4647e-6`, `6.9847e-6`, and `3.5067e-5`. Shared-mask values are the relevant
-fit comparison because zero-filled voxels at the differing BET boundary
-dominate whole-grid errors.
-
-### Legacy correction
-
-The public nonanatomical fixture contained 14 volumes on a `20x20x20` grid.
-The Python CLI used eight workers; the reference used the unmodified SimNIBS
-4.6 legacy path.
+Public synthetic fixture: 14 volumes on a `20×20×20` grid, 8 workers vs. SimNIBS 4.6 legacy path.
 
 | Implementation | Wall time | Peak RSS |
 | --- | ---: | ---: |
-| dwi2cond-xp process, median of 3 | 2.75 s | 226,824 KiB |
-| SimNIBS 4.6 / FSL 6.0.4 harness | 6.766 s | 145,436,672 bytes |
+| `dwi2cond-xp` (median of 3: 2.75 / 2.71 / 2.87 s) | 2.75 s | 226,824 KiB |
+| SimNIBS 4.6 / FSL 6.0.4 | 6.766 s | 145,436,672 bytes |
 
-The Python process samples were `2.75/2.71/2.87 s`, giving an observed
-`2.46x` median ratio on this fixture. Linux used eight processes only for the
-independent 4 mm per-volume stages; the source-required first 8 mm propagation
-remained sequential. The measured optimization snapshot preserved the final
-interpolation count and produced bitwise-identical matrices, corrected DWI,
-mean, mask, tensor, FA, SSE, and valid mask relative to its retained Python
-baseline.
+Observed median ratio was `2.46×` (the first 8 mm pass stays sequential while independent 4 mm per-volume stages use 8 processes). Across the 14 transforms, max matrix difference vs. FSL was `0.0699333`, with mean / max FOV corner displacement differences of `0.0652414 mm` / `0.0941606 mm`. Corrected-DWI and `b>0`-mean relative L2 errors were `0.00910157` and `0.0130192`, with mask Dice `0.993194707`. With FSL matrices fixed, Python sinc resampling achieved `7.42962e-7` relative L2 (`0.00428009` max abs), showing that most difference originates in the optimizer endpoint. On this sharp noiseless fixture, common-mask tensor / FA / SSE relative L2 was `0.772510` / `0.0373037` / `1.06086`, dropping to `0.00287432` / `0.00248977` for tensor / FA across 836 interior voxels after 3 mask erosions.
 
-Across the 14 transforms, the largest matrix maximum absolute difference from
-FSL was `0.0699333`; mean and maximum moving-FOV corner displacement
-differences were `0.0652414 mm` and `0.0941606 mm`. Corrected-DWI and corrected
-`b>0`-mean relative L2 errors were `0.00910157` and `0.0130192`, and mask Dice
-was `0.993194707`. With FSL matrices fixed, Python sinc resampling reached
-`7.42962e-7` relative L2 and `0.00428009` maximum absolute error, locating the
-dominant difference in the optimizer endpoint.
+#### GRE fieldmap correction
 
-The sharp, noiseless fixture makes tensor and SSE ratios sensitive to small
-boundary-transform changes. Within the common masks, tensor/FA/SSE relative L2
-values were `0.772510/0.0373037/1.06086`; after three mask erosions, tensor and
-FA values were `0.00287432/0.00248977` in the remaining 836 interior voxels.
+Public synthetic fixture: `16×14×12` magnitude/fieldmap/`b0` grid, unwrapped `rad/s` field, `y-` PE, `0.5 ms` dwell time, 8 candidate workers, 11,349 6-DOF MI cost evaluations.
 
-### GRE fieldmap correction
-
-The public nonanatomical fixture used a `16x14x12`
-magnitude/fieldmap/b0 grid, an already unwrapped radians-per-second field,
-`y-` phase encoding, 0.5 ms dwell time, explicit masks, no median filter, and
-eight candidate workers. The complete 6-DOF mutual-information FLIRT schedule
-performed 11,349 cost evaluations.
-
-| Implementation | Process wall time | Recorded pipeline time | Peak RSS |
+| Implementation | Process wall time | Internal pipeline time | Peak RSS |
 | --- | ---: | ---: | ---: |
-| dwi2cond-xp measured snapshot | 1.49/1.51/1.51 s | 0.589/0.632/0.623 s | 204,644--205,204 KiB |
-| SimNIBS 4.6 / FSL 6.0.4 harness | 0.46 s | included | not recorded |
+| `dwi2cond-xp` | 1.49 / 1.51 / 1.51 s | 0.589 / 0.632 / 0.623 s | 204,644–205,204 KiB |
+| SimNIBS 4.6 / FSL 6.0.4 | 0.46 s | included | — |
 
-The Python optimization snapshot retained candidate order, cost reduction,
-search ranges, iteration limits, and stopping conditions. Its final matrix and
-all seven checked NIfTI arrays were bitwise equal to the retained Python
-baseline, with the evaluation count unchanged. The matrix maximum absolute
-difference from FSL was `1.266861e-5`.
+On this tiny grid, startup and compiled-optimizer overhead favored FSL. Max matrix difference vs. FSL was `1.266861e-5`. For `y-`, relative L2 errors on distorted magnitude, mapped field, voxel shift, and corrected `b0` were `4.56e-8`, `6.66e-7`, `8.93e-7`, and `7.36e-8` (exact masks); for `y`, they were `4.98e-8`, `2.03e-7`, `3.06e-7`, and `6.64e-8` (exact masks).
 
-For `y-`, distorted magnitude, mapped field, voxel shift, and corrected-b0
-relative L2 errors against FSL were `4.56e-8`, `6.66e-7`, `8.93e-7`, and
-`7.36e-8`; mapped and corrected masks were exact. For `y`, the corresponding
-values were `4.98e-8`, `2.03e-7`, `3.06e-7`, and `6.64e-8`, again with exact
-masks. FSL was faster on this very small fixture, where compiled optimizer and
-startup costs dominate; the measurement does not characterize anatomical GRE
-runtime.
+#### TOPUP
 
-### Fixed TOPUP subset
+Public reverse-PE fixture: 2 volumes on a `16×14×12` grid using the 9-level `b02b0_nosubsamp.cnf` schedule, 8 Numba workers with warm disk cache.
 
-The public reverse-PE fixture contained two volumes on a `16x14x12` grid. Both
-implementations used the unchanged nine-level `b02b0_nosubsamp.cnf` schedule.
-The Python runs used eight Numba workers, and the Numba disk cache was populated
-before the independent-process measurements.
-
-| Implementation | Complete-process wall time | Median peak RSS |
+| Implementation | Process wall time | Median peak RSS |
 | --- | ---: | ---: |
-| dwi2cond-xp `prepare-topup` CLI | 2.14/2.06/2.12/2.18/2.34/2.04/2.03/2.04/2.26 s | about 225 MiB |
-| FSL 6.0.4 `topup` | 4.77/4.59/4.61 s | about 14 MiB |
+| `dwi2cond-xp prepare-topup` | 2.14 / 2.06 / 2.12 / 2.18 / 2.34 / 2.04 / 2.03 / 2.04 / 2.26 s (median 2.12 s) | ~225 MiB |
+| FSL 6.0.4 `topup` | 4.77 / 4.59 / 4.61 s (median 4.61 s) | ~14 MiB |
 
-The medians were `2.12 s` and `4.61 s`, an observed `2.17x` wall-time ratio on
-this fixture. The timed Python snapshot retained the nine-level schedule,
-iteration counts, stopping conditions, and ordered accumulation of nonzero
-terms. Its five public artifacts were file-bitwise equal to the retained
-post-source-correction Python baseline. First-time JIT compilation was not part
-of this steady-state comparison.
+Median ratio was `2.17×` on this small synthetic fixture. Against FSL, final field relative L2 / max abs differences were `0.00429657` / `0.451101 Hz`; corrected-pair relative L2 / max abs were `0.00161346` / `1.41406` (pair consistency `0.00922993` vs. FSL's `0.00892792`). Max movement-parameter difference was `0.00241634`, while the movement matrix matched a direct FSL C++ probe within `2.78e-17`.
 
-Against FSL, final field relative L2 and maximum absolute differences were
-`0.00429657` and `0.451101 Hz`. Inside the joint validity mask, corrected-pair
-relative L2 and maximum absolute differences were `0.00161346` and `1.41406`;
-pair consistency was `0.00922993`, compared with FSL's `0.00892792`. The
-largest movement-parameter absolute difference was `0.00241634`, while the
-movement matrix matched a direct FSL C++ probe within `2.78e-17`. The remaining
-output difference reflects optimizer-trajectory amplification. Because this
-was a tiny synthetic input, it does not establish anatomical-size TOPUP
-performance.
+#### EDDY `--repol`
 
-### EDDY `--repol`
-
-The public deterministic fixture contained 26 volumes on a `26x26x18` grid:
-two b0 volumes, one 24-direction shell, known volume motion and quadratic EC,
-and four injected bad slices. Both implementations used seed 1 and eight
-threads on the same host. The complete boundary included process startup,
-NIfTI read/write, five registration rounds, prediction replacement, rotated
-b-vectors, shell alignment, and structured outputs.
+Public deterministic fixture: 26 volumes on a `26×26×18` grid (2 `b0`, 24 directions, known motion and quadratic EC, 4 injected outlier slices), seed 1, 8 threads on the same host.
 
 | Implementation | Wall time | User time | Peak RSS |
 | --- | ---: | ---: | ---: |
-| dwi2cond-xp `prepare-eddy` | 7.76 s | 39.68 s | 238,076 KiB |
+| `dwi2cond-xp prepare-eddy` | 7.76 s (6.896 s internal) | 39.68 s | 238,076 KiB |
 | FSL 6.0.4 `eddy_openmp` | 9.77 s | 37.93 s | 36,680 KiB |
 
-The complete-process ratio was `1.26x`; Python's recorded algorithm
-boundary was `6.896 s`. All four injected outliers, at volume/slice pairs
-`(5,8)`, `(11,9)`, `(18,7)`, and `(23,10)`, matched exactly. Repeated Python
-runs produced byte-identical parameter and outlier-map files.
+Process ratio was `1.26×`. All 4 injected outliers at `(5, 8)`, `(11, 9)`, `(18, 7)`, and `(23, 10)` were detected accurately, and repeated runs produced byte-identical parameter and outlier files. Within the 3,512-voxel mask, relative L2 errors were `0.0035352` (corrected DWI), `0.0031508` (outlier-free scan-space data), and `0.0014983` (rotated b-vectors). Fitting both outputs with the same WLS solver gave tensor / FA / SSE relative L2 of `0.0060714` / `0.0035526` / `0.0539494`, with SSE mean / P99 / max absolute differences of `0.001279` / `0.01844` / `0.07959` (the near-zero residual denominator inflates relative SSE).
 
-Within the 3,512-voxel brain mask, corrected-DWI relative L2 was `0.0035352`.
-Outlier-free scan-space data and rotated b-vectors had relative L2 values of
-`0.0031508` and `0.0014983`. Applying the same project WLS implementation to
-each corrected result gave tensor/FA/SSE relative L2 values of
-`0.0060714/0.0035526/0.0539494`; SSE mean/P99/maximum absolute differences were
-`0.001279/0.01844/0.07959`. The relative SSE value is amplified by a near-zero
-residual denominator, so the absolute statistics are reported alongside it.
+### DTI fitting
 
-## DTI fitting
-
-The private HCP b0+b1000 input contained 108 volumes on a `145x174x145` grid
-with 881,299 masked voxels. The output boundary included tensor, FA, MD, MO,
-L1--L3, V1--V3, S0, SSE, validity mask, and QA JSON.
+Private HCP `b0 + b1000` input: 108 volumes on a `145×174×145` grid, 881,299 masked voxels, identical WLS and `grad_dev` settings.
 
 | Implementation | Workers | Wall time | CPU utilization | Peak RSS |
 | --- | ---: | ---: | ---: | ---: |
-| dwi2cond-xp Python | 16 | 9.76 s | 670% | 767,656 KiB |
+| `dwi2cond-xp` Python | 16 | 9.76 s | 670% | 767,656 KiB |
 | FSL 6.0.4 | 1 process | 108.23 s | 99% | 2,023,996 KiB |
 
-The same server, DWI, shell selection, WLS/gradient-nonlinearity semantics, and
-output set were used. The observed wall-time ratio was `11.09x`; Python peak
-RSS was approximately 37.9% of FSL's. This is a stage result for one input and
-one server, whose exact CPU model was not captured in the frozen measurement
-record.
+Observed wall-time ratio was `11.09×`, with Python peak RSS at ~37.9% of FSL's (exact CPU model was not recorded in this early log).
 
-## DTI-to-T1 registration
+### DTI-to-T1 registration
 
-### Automatic affine registration
+#### Automatic affine registration
 
-The private whole-head comparison used the same fitted tensor/FA/SSE and CHARM
-T1, labeling, and bias-corrected T1. The Python boundary included the complete
-12-DOF registration, an independent 6-DOF QA registration, affine tensor
-interpolation and rotation, FA/V1 decomposition, masks, gzip outputs, and
-FA/SSE QA. Eight candidate workers were requested; lower-level runtimes were
-not additionally thread-limited.
+Private whole-head input: fitted tensor/FA/SSE plus CHARM T1, labeling, and bias-corrected T1, including 12-DOF registration, independent 6-DOF QA, tensor interpolation/rotation, FA/V1 decomposition, and gzip outputs (8 candidate workers).
 
 | Implementation | Wall time | CPU utilization | Peak RSS |
 | --- | ---: | ---: | ---: |
-| dwi2cond-xp measured snapshot | 53.23 s | 2351% | 3,103,744 KiB |
+| `dwi2cond-xp` | 53.23 s | 2351% | 3,103,744 KiB |
 | SimNIBS 4.6 / FSL 6.0.4 | 233.18 s | 99% | 2,142,568 KiB |
 
-The observed same-machine wall-time ratio was `4.38x`. Profiling attributed
-about 5 seconds to T1 preparation, 17--20 seconds to the overlapping 12/6-DOF
-registrations, and about 29 seconds to the tensor and derived-output critical
-path.
+Observed ratio was `4.38×` (~5 s T1 prep, 17–20 s 12/6-DOF registration, ~29 s tensor and derived outputs). Against FSL, max 12-DOF matrix difference was `0.00661515` (mean / max corner displacement `0.00385192` / `0.00771821 mm`); registered tensor and FA relative L2 were `2.37187e-4` and `3.23951e-4` across 3,947,315 identical FA-support voxels. `V1` axial-angle mean / P99 were `0.0156600°` / `0.155766°` (max `84.2445°` at a low-anisotropy boundary voxel). Independent 6-DOF FA and SSE QA relative L2 were `1.23549e-4` and `2.22144e-4`, with identical grids, T1 brain, and brain rim.
 
-Against FSL, the 12-DOF matrix maximum absolute difference was `0.00661515`;
-mean and maximum moving-FOV corner displacement differences were
-`0.00385192/0.00771821 mm`. Registered tensor and FA relative L2 errors were
-`2.37187e-4` and `3.23951e-4`, with exactly 3,947,315 FA-support voxels in both.
-V1 axial-angle mean/P99 were `0.0156600/0.155766` degrees. The maximum was
-`84.2445` degrees at a low-anisotropy or boundary voxel. The independent 6-DOF
-FA and SSE QA relative L2 errors were `1.23549e-4` and `2.22144e-4`; output
-grids, T1 brain, and brain rim matched exactly.
+#### Nonlinear registration
 
-The optimization snapshot kept matrices, registered tensor, valid mask, and QA
-arrays bitwise equal to its retained Python baseline. FA/V1 changed at three
-voxels when the source rule was restored that tensor-decomposition outputs stay
-zero unless the largest eigenvalue is positive.
-
-### Nonlinear registration
-
-The public `24x23x22` synthetic fixture used the same FA, tensor, T1 reference,
-and affine initialization for both implementations. The FSL boundary ran the
-fixed `fnirt --subsamp=8,4,2,2`, `vecreg`, and tensor-decomposition sequence.
-The Python boundary additionally wrote a validity mask, two Jacobian products,
-and structured QA.
+Public `24×23×22` synthetic fixture with shared FA, tensor, T1 reference, and affine initialization, running `fnirt --subsamp=8,4,2,2`, `vecreg`, and tensor decomposition (Python also writes a validity mask, two Jacobians, and structured QA).
 
 | Implementation | Wall time | Peak RSS |
 | --- | ---: | ---: |
-| dwi2cond-xp complete CLI, 8 workers | 9.74 s | 289,984 KiB |
-| SimNIBS 4.6 / FSL 6.0.4 harness | 9.203 s | 118,861,824 bytes |
+| `dwi2cond-xp` CLI, 8 workers | 9.74 s (8.98 s internal) | 289,984 KiB |
+| SimNIBS 4.6 / FSL 6.0.4 | 9.203 s | 118,861,824 bytes |
 
-Python was about 5.8% slower on this small complete boundary while producing
-the additional outputs. Its internal recorded wall time was `8.98 s`.
-
-For the timed snapshot, warped-FA relative L2 was `0.00309871`; deformation
-vector error had mean/P99/maximum values of `0.204/0.603/1.147 mm`, and
-Jacobian relative L2 was `0.0253746`. Common tensor support had relative L2
-`0.0445701`. FA-support Dice was `0.996765`, common-support FA relative L2 was
-`6.90e-8`, and sign-invariant V1 angle mean/P99/maximum was
-`2.533/8.131/11.352` degrees.
-
-The sparse PCG system is sufficiently ill-conditioned that BLAS
-reduction-level differences can change the accepted optimizer endpoint.
-Coefficient or field bitwise identity with FSL is therefore not part of this
-historical result; the reported image, field, tensor, and direction metrics are
-the relevant A/B evidence for the timed snapshot.
+Python was ~5.8% slower on this small fixture while writing extra diagnostic outputs. Warped-FA relative L2 was `0.00309871`; deformation error mean / P99 / max was `0.204` / `0.603` / `1.147 mm`; Jacobian relative L2 was `0.0253746`; common-support tensor relative L2 was `0.0445701`; FA-support Dice was `0.996765`; common-support FA relative L2 was `6.90e-8`; and sign-invariant `V1` angle mean / P99 / max was `2.533°` / `8.131°` / `11.352°`. Because the sparse PCG system is ill-conditioned, small floating-point reduction differences can shift the final optimizer endpoint relative to FSL.

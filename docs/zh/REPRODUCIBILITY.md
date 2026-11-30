@@ -4,11 +4,11 @@
 
 [文档目录](README.md) · [项目首页](../../README.zh-CN.md)
 
-## 干净环境
+## 环境配置
 
-使用 Python 3.11，数值栈固定为 NumPy 2.3.0 和 Numba 0.64.0。SimNIBS 集成流程要求 SimNIBS 4.6.0，张量处理核心可独立运行。
+`dwi2cond-xp` 使用 Python 3.11，核心数值依赖锁定为 NumPy `2.3.0` 与 Numba `0.64.0`。SimNIBS 集成流程需要 SimNIBS `4.6.0`，张量计算核心则可独立运行。
 
-在已有 SimNIBS 环境中，从[对应发布页面](https://github.com/ayakacxy/dwi2cond-xp/releases/tag/v0.4.0)下载 wheel，保留现有依赖安装：
+在已有 SimNIBS 4.6.0 环境中安装（不改动原有依赖），可从 [v0.4.0 发布页](https://github.com/ayakacxy/dwi2cond-xp/releases/tag/v0.4.0)下载 wheel 后执行：
 
 ```bash
 conda activate simnibs
@@ -17,7 +17,7 @@ python -c "import simnibs, dwi2cond_xp; assert simnibs.__version__ == '4.6.0'"
 python -m pip check
 ```
 
-`--no-deps` 假设环境已具备所需依赖版本。新建完整流程环境时使用仓库提供的环境文件：
+从源码新建独立的完整流程环境：
 
 ```bash
 conda env create -f environment.yml
@@ -26,19 +26,19 @@ python -m pip install -e .
 dwi2cond-xp --help
 ```
 
-仅使用核心时，可以创建 Python 3.11 虚拟环境并安装基础包：
+仅使用张量核心时，可在 Python 3.11 虚拟环境中安装基础包：
 
 ```bash
 python -m venv .venv
 ```
 
-Linux/macOS 使用 `source .venv/bin/activate` 激活，Windows PowerShell 使用 `.venv\Scripts\Activate.ps1`，然后执行 `python -m pip install .`。
+在 Linux/macOS 下执行 `source .venv/bin/activate`（Windows PowerShell 下执行 `.venv\Scripts\Activate.ps1`）激活环境，然后运行 `python -m pip install .`。
 
-### 开发与构建
+### 开发与打包
 
-开发及发布工具通过 `.[test,release,viz]` 安装。开发时运行 Ruff 和受影响模块的测试；文档修改检查链接、版本与示例。完整数值检查为 `python scripts/run_coverage.py`，包含单元测试及合成 TOPUP/EDDY/FNIRT CLI 流程，并要求 100% 语句覆盖率。
+开发与发布工具通过 `.[test,release,viz]` 安装。开发过程中请运行 Ruff 与受影响模块的测试；修改文档时请检查链接、版本号和示例。完整数值校验命令为 `python scripts/run_coverage.py`，会运行单元测试及合成 TOPUP/EDDY/FNIRT CLI 流程，并检查 100% 语句覆盖率。
 
-构建 wheel 和源码包：
+构建并校验发行包：
 
 ```bash
 python -m build --outdir .work/package/dist
@@ -47,7 +47,7 @@ python scripts/build_release_metadata.py --dist .work/package/dist
 python scripts/verify_release.py --dist .work/package/dist
 ```
 
-构建或性能测试可使用项目内的临时目录和缓存。Linux/macOS 设置示例：
+建议将构建与测试缓存放在项目目录 `.work/package` 下，避免污染系统目录。Linux/macOS 示例：
 
 ```bash
 mkdir -p .work/package/tmp .work/package/cache
@@ -58,7 +58,7 @@ export NUMBA_CACHE_DIR="$XDG_CACHE_HOME/numba"
 export MPLCONFIGDIR="$XDG_CACHE_HOME/matplotlib"
 ```
 
-Windows PowerShell：
+Windows PowerShell 示例：
 
 ```powershell
 $workDir = Join-Path (Get-Location) ".work/package"
@@ -70,20 +70,20 @@ $env:NUMBA_CACHE_DIR = "$workDir/cache/numba"
 $env:MPLCONFIGDIR = "$workDir/cache/matplotlib"
 ```
 
-发布附件包含 wheel、源码包、CycloneDX SBOM 和 `SHA256SUMS`。下载后核对摘要，在独立环境中安装 wheel，检查导入与 CLI 帮助。发布步骤见[发布流程](RELEASE_PROCESS.md)。
+每次发布均包含 wheel、源码包、CycloneDX SBOM 与 `SHA256SUMS`。下载后可校验摘要、在干净环境中安装并检查导入和 `--help`。发布步骤见[发布流程](RELEASE_PROCESS.md)。
 
 ## CPU 与可选 CUDA
 
-FNIRT Hessian 装配和 PPD 默认使用 CPU，不需要 CuPy 或 CUDA 设备。`--fnirt-device cuda` 需要 Numba CUDA、可用 NVIDIA 驱动和兼容的 CUDA 工具包；`--ppd-device cuda` 还需要兼容的 CuPy。这些依赖不随基础包安装。
+FNIRT Hessian 装配和 PPD 默认在 CPU 上运行，不依赖 CUDA 或 CuPy。开启 `--fnirt-device cuda` 需要 Numba CUDA、NVIDIA 驱动和兼容的 CUDA 工具包；开启 `--ppd-device cuda` 还需要兼容版本的 CuPy。这些可选依赖不会随基础包安装。
 
-已有 CUDA 测量环境为 Linux、RTX 2080 Ti、CUDA 12.8、Numba 0.64.0 和 CuPy 14.2.0。这些信息用于标明测试环境；CPU 平台检查与 GPU 测量分别列在[验证记录](VALIDATION.md)和[性能报告](BENCHMARKS.md)。
+测试使用的参考 CUDA 环境为 Linux、NVIDIA RTX 2080 Ti、CUDA 12.8、Numba 0.64.0 与 CuPy 14.2.0。跨平台测试与 GPU 实测见[验证记录](VALIDATION.md)和[性能报告](BENCHMARKS.md)。
 
-## 参考工具
+## 可选参考工具
 
-可选数值对照使用本地安装的 FSL 6.0.4 和 SimNIBS 4.6.0。CI 不下载 FSL，运行流程也不调用 FSL。外部工具不可用时，参考测试会报告跳过。源码摘要和对照产物见[FSL 参考说明](FSL_REFERENCE.md)。
+与上游工具的数值对照依赖本地安装的 FSL 6.0.4 和 SimNIBS 4.6.0。CI 不会下载 FSL，运行时也不需要 FSL；缺少这些工具时，对应参考测试会自动跳过。参考脚本摘要与测试样例见[FSL 参考说明](FSL_REFERENCE.md)。
 
-## 真实数据
+## 真实数据复现
 
-按原始条款获取扩散与结构数据，准备所选流程需要的 CHARM 头模型。记录输入摘要、形状、壳层选择、掩膜、梯度、坐标选项、求解器、线程数、软件版本、命令及 QA 输出。
+请按原始数据协议获取扩散与结构影像并生成 CHARM 头模型。为便于复现，建议记录输入哈希、图像尺寸、选壳方式、掩膜、梯度与坐标参数、求解器、线程数、软件版本、完整命令以及 QA 清单。
 
-性能对照应使用相同输入，并说明是否计入进程启动、JIT 编译、缓存、QA、发布和 FEM。重复运行与首次调用分别报告，不同配置的数据和输出分别保存。既有测量见[性能报告](BENCHMARKS.md)。
+开展耗时对比时，请使用相同输入并明确标注是否包含启动、JIT 编译、缓存、QA、发布与 FEM 阶段；冷启动与热缓存结果分开报告，不同配置的输出保存在独立目录中。已有实测见[性能报告](BENCHMARKS.md)。

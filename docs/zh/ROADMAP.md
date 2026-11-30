@@ -4,19 +4,19 @@
 
 [文档目录](README.md) · [项目首页](../../README.zh-CN.md)
 
-当前版本提供适用于 SimNIBS 4.6 的单壳层扩散数据到电导率流程：原始 DWI 处理或张量导入、T1 配准、张量重定向、电导率映射和仿真接口。
+`dwi2cond-xp` 提供面向 SimNIBS 4.6 的完整单壳层扩散数据到电导率流程，涵盖原始 DWI 预处理或已拟合张量导入、T1 配准、张量重定向、电导率映射以及 FEM / 先导场接口。
 
 ## 维护重点
 
-- 梯度、张量和图像坐标处理的正确性。
-- 依赖与平台兼容。
-- 保持数值方法的运行时间和内存优化。
-- 清晰的安装、输入和输出说明。
+- 保持梯度、张量与图像坐标处理的数值准确性。
+- 维护 Linux、macOS、Windows 跨平台及依赖兼容性。
+- 在不改变数值方法的前提下推进经实测验证的性能优化。
+- 持续完善安装、输入与输出文档。
 
-默认使用 CPU。可选 CUDA 加速 FNIRT Hessian 装配和 PPD；LM/PCG 仍在 CPU 执行。[性能报告](BENCHMARKS.md)记录完整流程的耗时与内存。当前工作计划不包含进一步的内存优化。
+CPU 为默认后端，可选 CUDA 用于加速 FNIRT Hessian 装配与 PPD（LM/PCG 仍在 CPU 执行）。当前耗时与内存表现见[性能报告](BENCHMARKS.md)。
 
 ## 支持范围
 
-项目实现 SimNIBS 4.6 使用的固定预处理与配准配置，每次张量拟合接受一个非零扩散壳层。包裹相位解缠，以及任意 TOPUP、EDDY 或 FNIRT 配置，需要其他工具处理。
+本项目面向 SimNIBS 4.6 所使用的预处理与配准流程，每次张量拟合处理单个非零壳层。包裹相位解缠以及任意自定义的 TOPUP、EDDY 或 FNIRT 参数组合超出当前范围，建议使用专门工具处理。
 
-功能建议应说明采集或分析场景、预期输出和可复现的验证示例，可通过 [GitHub issues](https://github.com/ayakacxy/dwi2cond-xp/issues) 讨论。已完成的变化见[更新记录](CHANGELOG.md)。
+欢迎通过 [GitHub issues](https://github.com/ayakacxy/dwi2cond-xp/issues) 提出功能建议，并在提议中说明采集或分析场景、预期输出及可复现样例。历史变更见[更新记录](CHANGELOG.md)。

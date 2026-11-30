@@ -4,11 +4,11 @@
 
 [Documentation](README.md) · [Project home](../../README.md)
 
-Commands below assume installation is complete. Replace example file names with your inputs; output directories are created by the workflow. Input and coordinate requirements are described in [Inputs](INPUTS.md).
+These examples assume `dwi2cond-xp` is installed. Replace placeholder filenames with your own data; output directories are created automatically. See [Inputs](INPUTS.md) for data and coordinate requirements.
 
 ## Complete raw-DWI workflow
 
-The default is legacy correction followed by nonlinear T1 registration. The tensor and its provenance are written to m2m after QA succeeds.
+Runs legacy motion/eddy correction followed by nonlinear T1 registration, publishing the tensor and provenance to `m2m_subject` after QA passes:
 
 ```bash
 dwi2cond-xp run-pipeline \
@@ -18,7 +18,7 @@ dwi2cond-xp run-pipeline \
 
 ## Reverse-phase-encoding data
 
-For a reverse-PE series, the pipeline prepares TOPUP and EDDY together. Readout time is in seconds; PE directions refer to the internal FSL axes.
+Prepares TOPUP and EDDY together from a reverse-PE series. Readout time is in seconds, and phase-encoding directions refer to internal FSL axes:
 
 ```bash
 dwi2cond-xp run-pipeline \
@@ -30,16 +30,16 @@ dwi2cond-xp run-pipeline \
 
 ## Pre-fitted tensor
 
-Import a tensor ordered `Dxx,Dxy,Dxz,Dyy,Dyz,Dzz` and run the same T1 mapping and QA stages.
+Imports a tensor ordered `Dxx, Dxy, Dxz, Dyy, Dyz, Dzz` and runs T1 registration, QA, and publication:
 
 ```bash
 dwi2cond-xp run-prefit-pipeline \
   DTI_tensor.nii.gz m2m_subject workflow_outputs --workers 8
 ```
 
-## Nomoco preparation
+## `nomoco` preparation
 
-Use this path when motion, eddy-current and susceptibility correction are unnecessary or have already been handled externally.
+Use when motion, eddy-current, and susceptibility corrections are unnecessary or already completed externally:
 
 ```bash
 dwi2cond-xp preprocess-nomoco \
@@ -47,11 +47,11 @@ dwi2cond-xp preprocess-nomoco \
   --workers 8
 ```
 
-Outputs include tensor, FA, SSE, brain and validity masks, and `nomoco_qa.json`. The aligned b0 mean is used to build the reference; its transforms are not applied to diffusion volumes.
+Writes tensor, FA, SSE, brain and validity masks, and `nomoco_qa.json`. Aligned `b0` volumes are used to build the reference image and mask without transforming the diffusion volumes.
 
 ## Legacy motion/eddy correction
 
-Run the two-pass correction with motion-aware gradient rotation:
+Runs two-pass correction with motion-aware gradient rotation:
 
 ```bash
 dwi2cond-xp preprocess-legacy \
@@ -59,11 +59,11 @@ dwi2cond-xp preprocess-legacy \
   --workers 8 --bvec-mode corrected
 ```
 
-Outputs include the corrected DWI, final volume transforms, nodif and mask, tensor maps and `legacy_qa.json`. `--bvec-mode compat46` omits motion rotation; add `--component-mode simnibs46-literal` only when comparing storage-component behavior with the upstream script.
+Writes the corrected DWI, final per-volume transforms, `nodif`, brain mask, tensor maps, and `legacy_qa.json`. Use `--bvec-mode compat46` to skip motion rotation, and `--component-mode simnibs46-literal` only when comparing storage-component handling against upstream SimNIBS.
 
 ## GRE fieldmap
 
-Prepare an already unwrapped rad/s field and use its displacement with legacy correction:
+Prepares an unwrapped `rad/s` fieldmap and passes the resulting displacement field to legacy correction:
 
 ```bash
 dwi2cond-xp prepare-fieldmap \
@@ -75,11 +75,11 @@ dwi2cond-xp preprocess-legacy \
   --fieldmap-corrected-mask fieldmap_out/corrected_mask.nii.gz --workers 8
 ```
 
-Dwell time is in milliseconds. The output displacement uses signed world millimetres and accompanies its corrected mask. Wrapped phase needs external unwrapping first.
+Dwell time is in milliseconds; the displacement output is in signed world millimetres and pairs with its corrected mask. Wrapped phase maps should be unwrapped externally first.
 
 ## Standalone TOPUP
 
-Estimate the fixed reverse-PE field from matching b0 images:
+Estimates susceptibility distortion from matching forward and reverse `b0` images:
 
 ```bash
 dwi2cond-xp prepare-topup \
@@ -87,11 +87,11 @@ dwi2cond-xp prepare-topup \
   --readout-seconds 0.05 --phase-encoding-direction y --workers 8
 ```
 
-The output contains a Hz field, spline coefficients, motion parameters, corrected images, mask and QA. `topup_fieldcoef.nii.gz` and `topup_movpar.txt` also form an FSL-readable prefix bundle. Supported PE axes are x and y, with either sign.
+Writes the Hz field, spline coefficients, motion parameters, corrected images, mask, and QA. `topup_fieldcoef.nii.gz` and `topup_movpar.txt` form an FSL-compatible prefix bundle. Supported PE directions are `x`, `x-`, `y`, and `y-`.
 
 ## Standalone EDDY
 
-Run the fixed single-shell path with an optional prepared TOPUP field:
+Runs single-shell EDDY with an optional TOPUP susceptibility field:
 
 ```bash
 dwi2cond-xp prepare-eddy \
@@ -100,11 +100,11 @@ dwi2cond-xp prepare-eddy \
   --susceptibility-field topup_out/field_hz.nii.gz
 ```
 
-Omit `--susceptibility-field` to run without TOPUP. Outputs include corrected and prediction-replaced DWI, 16 parameters per volume, rotated gradients, outlier/shell-alignment files, iteration histories and QA.
+Omit `--susceptibility-field` to run without TOPUP. Outputs include corrected and prediction-replaced DWI, 16 parameters per volume, rotated gradients, outlier and shell-alignment files, iteration logs, and QA.
 
 ## Fit preprocessed DWI
 
-Use a same-grid mask and gradients corresponding to the processed volumes. The gradient-deviation option is optional.
+Fits a tensor using a same-grid mask, matching gradients, and optional gradient-deviation volume:
 
 ```bash
 dwi2cond-xp fit-dti \
@@ -115,11 +115,11 @@ dwi2cond-xp fit-dti \
   --qa-json tensor_fit_qa.json
 ```
 
-For multishell data, select one shell explicitly. Near-zero b-values can be included with `--b0-threshold`; see [Inputs](INPUTS.md).
+For multishell data, select one shell explicitly; near-zero b-values can be included with `--b0-threshold` (see [Inputs](INPUTS.md)).
 
 ## Apply an existing alignment
 
-This example assumes an external process has already aligned DWI and T1 world coordinates:
+When external processing has already aligned DWI and T1 world coordinates:
 
 ```bash
 dwi2cond-xp register-tensor \
@@ -130,11 +130,11 @@ dwi2cond-xp register-tensor \
   --qa-json tensor_registration_qa.json
 ```
 
-Otherwise supply the input-world-to-reference-world affine with `--world-transform`, or estimate registration using the next command.
+Otherwise pass an input-world-to-reference-world affine with `--world-transform`, or estimate registration with `register-t1`.
 
 ## Automatic affine registration
 
-Estimate FA-to-T1 alignment and produce registered tensors and QA:
+Estimates FA-to-T1 alignment and writes registered tensors and QA:
 
 ```bash
 dwi2cond-xp register-t1 dti_outputs m2m_subject t1_registration_outputs \
@@ -143,7 +143,7 @@ dwi2cond-xp register-t1 dti_outputs m2m_subject t1_registration_outputs \
 
 ## Fixed-montage FEM
 
-Prepare a C3-to-C4 simulation without starting the solver:
+Previews a C3–C4 tDCS configuration without running the solver:
 
 ```bash
 dwi2cond-xp simulate-tdcs m2m_subject simulation_outputs \
@@ -154,11 +154,11 @@ dwi2cond-xp simulate-tdcs m2m_subject simulation_outputs \
   --cpus 8 --dry-run
 ```
 
-Remove `--dry-run` to solve. Run `scalar`, `vn`, `dir` and `mc` in separate output directories. Each run exports a T1-grid vector NIfTI ordered `Ex,Ey,Ez`, masked to WM/GM/CSF labels 1, 2 and 3. Magnitude is `sqrt(Ex^2 + Ey^2 + Ez^2)`.
+Remove `--dry-run` to solve, using separate output directories for `scalar`, `vn`, `dir`, and `mc`. Each run exports a T1-grid vector NIfTI (`Ex, Ey, Ez`) masked to WM/GM/CSF (labels 1, 2, 3), with magnitude `sqrt(Ex^2 + Ey^2 + Ez^2)`.
 
 ## Compare electric fields
 
-Draw the four vector fields with a shared component scale:
+Plots all four vector fields on a shared symmetric component scale:
 
 ```bash
 dwi2cond-xp compare-fields \
@@ -168,14 +168,14 @@ dwi2cond-xp compare-fields \
   --view components --plane axial --mask-labels 1 2 3
 ```
 
-Rows are `Ex/Ey/Ez`, columns are `scalar/vn/dir/mc`. The selected slice has the largest brain-mask area. See [SimNIBS integration](SIMNIBS_INTEGRATION.md) for lead-field output conventions.
+Rows show `Ex`, `Ey`, and `Ez`; columns show `scalar`, `vn`, `dir`, and `mc`, sliced at the largest brain-mask area. See [SimNIBS integration](SIMNIBS_INTEGRATION.md) for lead-field output conventions.
 
 ## CPU and CUDA
 
-CPU is the default. To use both optional CUDA backends for nonlinear registration:
+CPU is the default. To enable both optional CUDA backends during nonlinear registration:
 
 ```bash
 dwi2cond-xp run-pipeline raw_dwi.nii.gz bvals bvecs m2m_subject workflow_gpu --fnirt-device cuda --ppd-device cuda --workers 8
 ```
 
-FNIRT needs Numba CUDA; PPD additionally needs CuPy. The same options apply to `register-t1-nonlinear` and `run-prefit-pipeline`. LM/PCG and file writing remain on CPU. See [Reproducibility](REPRODUCIBILITY.md) for dependencies.
+`--fnirt-device cuda` requires Numba CUDA; `--ppd-device cuda` additionally requires CuPy. These options also apply to `register-t1-nonlinear` and `run-prefit-pipeline` (LM/PCG and file I/O remain on CPU). See [Reproducibility](REPRODUCIBILITY.md) for dependency details.
