@@ -4,11 +4,11 @@
 
 [Documentation](README.md) · [Project home](../../README.md)
 
-FSL 6.0.4 is the optional numerical reference for the fixed preprocessing and registration paths. It is installed separately and is not a runtime dependency of dwi2cond-xp.
+FSL 6.0.4 serves as an optional numerical reference for the SimNIBS 4.6 preprocessing and registration paths. It is installed separately and is not required to run `dwi2cond-xp`.
 
-## Source provenance
+## Reference provenance
 
-The reference scripts come from SimNIBS 4.6.0; its main script identifies dwi2cond version `0.4`. The recorded FSL build is `6.0.4:ddd0a010`. These source hashes identify the reference used in the retained comparisons:
+The reference shell scripts come from SimNIBS 4.6.0 (`dwi2cond` version `0.4`) paired with FSL build `6.0.4:ddd0a010`:
 
 | Script | SHA-256 |
 | --- | --- |
@@ -18,43 +18,43 @@ The reference scripts come from SimNIBS 4.6.0; its main script identifies dwi2co
 | `dwi2cond.t1reg.source.sh` | `539d1951621111495792c0957705494fc592579a9c0f3dc807dd6549a904205d` |
 | `dwi2cond.check.source.sh` | `29c3c907cd174bc628b3770feafb69831d4f4c76b41c91a97e1cfd938b655541` |
 
-Use a local installation of the matching build when repeating these comparisons. Outputs from another FSL version need their own reference record.
+When reproducing these comparisons, use the matching FSL build; other FSL versions should be recorded as separate references.
 
-## Stage artifact map
+## Stage artifact aliases
 
-The harness uses the following aliases to identify inputs and results:
+The comparison harness identifies stage inputs and outputs using standardized aliases:
 
-| Stage | Required public aliases |
+| Stage | Public aliases |
 | --- | --- |
-| input normalization | `dwi_raw`, `bvals`, `bvecs` |
-| b0 and mask | `nodif`, `nodif_brain`, `nodif_brain_mask`, `raw_fa`, `raw_sse` |
+| Input normalization | `dwi_raw`, `bvals`, `bvecs` |
+| `b0` and mask | `nodif`, `nodif_brain`, `nodif_brain_mask`, `raw_fa`, `raw_sse` |
 | `nomoco` handoff | `dwi_for_fit`, `fit_bvals`, `fit_bvecs`, `fit_mask` |
-| tensor fit | `tensor`, `fa`, `sse` |
+| Tensor fit | `tensor`, `fa`, `sse` |
 | T1 registration | `world_transform` or `warp`, `t1_tensor`, `registered_fa`, `registered_v1`, `registered_sse` |
-| final QA | `brain_rim`, `first_eigenvector_mesh`, `run_log` |
+| Final QA | `brain_rim`, `first_eigenvector_mesh`, `run_log` |
 
-NIfTI summaries record shape, dtype, affine, qform, sform, finite/nonzero counts and finite range. A named `grid_ref` can replace repeated identical geometry. Masks also record their voxel count.
+NIfTI summaries log shape, dtype, affine, `qform`, `sform`, finite/nonzero counts, and finite value ranges (with `grid_ref` avoiding repeated geometry blocks and masks also logging voxel counts).
 
 ## Execution semantics
 
-Each command runs in its own process and working directory. Missing tools produce `status: skipped`; nonzero exit, timeout or missing required output produces `status: failed`. Manifests record tool version, source hashes, redacted command, thread count, runtime and resource use. Numerical thresholds are fixed before evaluating candidate outputs.
+Each reference command runs in an isolated subprocess and working directory. Missing external tools report `status: skipped`, while nonzero exits, timeouts, or missing required files report `status: failed`. Manifests record tool versions, source hashes, redacted commands, thread counts, runtimes, and resource usage, with numerical acceptance thresholds defined prior to evaluation.
 
-## Frozen public evidence
+## Public reference fixtures
 
-`tests/fixtures/reference/` contains synthetic definitions, thresholds and aggregate reference results:
+`tests/fixtures/reference/` stores synthetic definitions, thresholds, and aggregate reference records:
 
-- `synthetic_nomoco_manifest.json` and `synthetic_nomoco_reference.json`;
-- `synthetic_legacy_reference.json`;
-- `synthetic_b0_motion_manifest.json` and `synthetic_preprocessing_manifest.json`;
-- GRE, TOPUP and EDDY reference JSON files;
-- `synthetic_eddy_interspersed_b0_reference.json`;
-- `synthetic_t1_registration_reference.json`;
-- `private_nomoco_reference.json`, containing aggregate statistics only.
+- `synthetic_nomoco_manifest.json` and `synthetic_nomoco_reference.json`
+- `synthetic_legacy_reference.json`
+- `synthetic_b0_motion_manifest.json` and `synthetic_preprocessing_manifest.json`
+- GRE, TOPUP, and EDDY reference JSON files
+- `synthetic_eddy_interspersed_b0_reference.json`
+- `synthetic_t1_registration_reference.json`
+- `private_nomoco_reference.json` (aggregate statistics only)
 
-Image fixtures are generated when needed. Public records contain no raw voxel arrays, credentials or identifying subject data. The reference-asset checker can inspect a directory with:
+Synthetic image fixtures are generated on demand; public files contain no raw voxel arrays, credentials, or identifying subject data. Inspect the fixture directory with:
 
 ```bash
 PYTHONPATH=src python tools/audit_reference_assets.py tests/fixtures/reference
 ```
 
-The measured agreement and current limitations are listed in [Validation](VALIDATION.md).
+See [Validation](VALIDATION.md) for measured agreement and scope.

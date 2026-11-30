@@ -7,17 +7,15 @@
 | Mode | Meaning |
 | --- | --- |
 | `scalar` | Fixed scalar conductivity per tissue |
-| `vn` | Local determinant normalization; retains tensor direction and anisotropy |
-| `dir` | One global scale across anisotropic tissues; retains local direction and intensity variation |
+| `vn` | Local determinant normalization; retains tensor direction and anisotropy ratio |
+| `dir` | Single global scale across anisotropic tissues; retains local direction and intensity variation |
 | `mc` | Same global scale as `dir`, with locally isotropic tensors |
 
-The equations below use tissue reference conductivities and diffusion tensors sampled onto the target voxels or mesh elements.
+The equations below use tissue reference conductivities and diffusion tensors sampled onto target voxels or mesh elements.
 
 ## Implemented equations
 
-The equations below are the mappings implemented by this project and matched
-against SimNIBS 4.6. For element or voxel $`i`$ in anisotropic tissue $`t`$, write
-the repaired diffusion tensor as
+These mappings match SimNIBS 4.6. For element or voxel $`i`$ in anisotropic tissue $`t`$, write the repaired diffusion tensor as
 
 $$
 \mathbf D_i = \mathbf V_i\mathrm{diag}
@@ -25,14 +23,11 @@ $$
 \qquad d_{i1}\ge d_{i2}\ge d_{i3}>0,
 $$
 
-where $`\mathbf V_i`$ contains the principal directions, $`\sigma_t`$ is the
-reference scalar conductivity of tissue $`t`$, and $`w_i`$ is the tetrahedron
-volume (or one for an unweighted voxel calculation).
+where $`\mathbf V_i`$ contains the principal directions, $`\sigma_t`$ is the reference scalar conductivity of tissue $`t`$, and $`w_i`$ is the tetrahedron volume (or $`1`$ for unweighted voxel calculations).
 
 ### `vn`: volume-normalized anisotropic mapping
 
-Define the local geometric mean $`g_i=(d_{i1}d_{i2}d_{i3})^{1/3}`$. The core
-mapping is
+With local geometric mean $`g_i=(d_{i1}d_{i2}d_{i3})^{1/3}`$, the mapping is
 
 $$
 \boldsymbol\Sigma_i^{\mathrm{vn}}
@@ -44,14 +39,11 @@ $$
 \det\left(\boldsymbol\Sigma_i^{\mathrm{vn}}\right)^{1/3}=\sigma_t.
 $$
 
-Thus `vn` preserves eigenvectors and relative anisotropy while setting the
-geometric mean conductivity locally to the tissue reference. This is the
-volume-normalized construction described by Güllmar et al. and used as the
-recommended anisotropic mapping in SimNIBS [3,4].
+`vn` preserves eigenvectors and relative anisotropy while setting the local geometric-mean conductivity to the tissue reference value. This is the volume-normalized mapping introduced by Güllmar et al. and recommended by SimNIBS [3,4].
 
 ### `dir`: directly scaled anisotropic mapping
 
-For every anisotropic tissue, first compute the volume-weighted tensor scale
+For each anisotropic tissue, compute the volume-weighted tensor scale
 
 $$
 m_t=
@@ -61,7 +53,7 @@ m_t=
 \right)^{1/3}.
 $$
 
-One global factor is then fitted jointly across the anisotropic tissues:
+One global factor $`s`$ is then fitted jointly across the anisotropic tissues:
 
 $$
 s=\underset{a}{\mathrm{argmin}}
@@ -71,14 +63,11 @@ s=\underset{a}{\mathrm{argmin}}
 \boldsymbol\Sigma_i^{\mathrm{dir}}=s\mathbf D_i.
 $$
 
-This retains DTI-driven direction, anisotropy, and spatial magnitude. It is the
-linear diffusion-to-conductivity family introduced by Tuch et al. and used in
-the direct mappings described by Rullmann et al. and Opitz et al. [1,2,4].
+This retains DTI-derived direction, anisotropy, and spatial magnitude variations, following the linear diffusion-to-conductivity family described by Tuch et al., Rullmann et al., and Opitz et al. [1,2,4].
 
 ### `mc`: mean-conductivity control
 
-`mc` uses the same fitted factor $`s`$ as `dir`, but replaces every local tensor
-by an isotropic tensor with the same determinant:
+`mc` uses the same global factor $`s`$ as `dir`, replacing each local tensor with an isotropic tensor of equal determinant:
 
 $$
 \boldsymbol\Sigma_i^{\mathrm{mc}}
@@ -86,21 +75,17 @@ $$
 =s\det(\mathbf D_i)^{1/3}\mathbf I.
 $$
 
-It therefore preserves the DTI-driven spatial variation in geometric-mean
-conductivity while removing directional anisotropy. `mc` is a DTI-derived
-control mode, not an anisotropic tensor field [4].
+This retains DTI-driven spatial variation in geometric-mean conductivity while removing directional anisotropy, serving as a control mode [4].
 
-## Safety and coordinate settings
+## Safety bounds and coordinate settings
 
-The mappings apply the configured eigenvalue, maximum-conductivity and anisotropy-ratio rules. Non-anisotropic tissues use the scalar reference conductivity. VN normalizes, applies safety correction, renormalizes and applies safety correction again; a bound-triggered final correction can slightly change the ideal determinant equality.
+All mappings enforce configured eigenvalue, maximum-conductivity, and anisotropy-ratio bounds; non-anisotropic tissues use the scalar reference $`\sigma_t\mathbf I`$. In `vn`, normalization and bound clamping run in two passes, so clamping on the second pass can slightly perturb the exact determinant equality above.
 
-A nonzero singular VN tensor has no defined determinant normalization and raises an error by default. `tensor-to-mesh --vn-singular-policy regularize` explicitly projects its spectrum to the configured anisotropy bound before the ordinary safety passes. QA records `regularized_singular_tensors`. This VN-only option is rejected for `dir` or `mc`.
+- **Singular `vn` tensors**: A nonzero rank-deficient tensor has zero determinant and raises an error by default. `tensor-to-mesh --vn-singular-policy regularize` explicitly projects its spectrum to the configured anisotropy bound before the standard safety passes and logs `regularized_singular_tensors` in QA. This option applies only to `vn` and is rejected for `dir` and `mc`.
+- **All-zero `dir`/`mc` tissues**: With intensity calibration enabled, an all-zero anisotropic tissue leaves the global scale undefined and raises an error. Passing `--no-correct-intensity` switches to the uncalibrated safety path.
+- **Eigensystem and basis**: `--eigensystem-mode stable` (default) uses symmetric `eigh`, while `simnibs46-literal` reproduces SimNIBS 4.6's general `eig` ordering and records basis orthogonality in QA. `--basis-mode physical` (default) normalizes each spatial affine column separately and rejects shear, while `simnibs46-literal` retains upstream normalization for comparison.
 
-With intensity calibration enabled, all-zero anisotropic `dir`/`mc` tissue raises an error because a global scale cannot be fitted. Explicit `--no-correct-intensity` uses the non-calibrated safety path.
-
-The default `--eigensystem-mode stable` uses symmetric `eigh`. `simnibs46-literal` uses general `eig`, including the upstream repeated-eigenvalue behavior; QA records basis orthogonality. The default `--basis-mode physical` normalizes each spatial affine column separately and rejects shear. Its literal option preserves the upstream normalization for comparison.
-
-Formal FEM and lead-field sessions use these selected settings through an instance-local adapter. The installed SimNIBS modules are unchanged. See [SimNIBS integration](SIMNIBS_INTEGRATION.md) for the consumer formats.
+During FEM and lead-field sessions, these settings are applied through an instance-local adapter without modifying installed SimNIBS modules. See [SimNIBS integration](SIMNIBS_INTEGRATION.md) for output formats.
 
 References:
 
@@ -121,5 +106,4 @@ References:
    stimulation*. NeuroImage. 2011;58(3):849-859.
    [doi:10.1016/j.neuroimage.2011.06.069](https://doi.org/10.1016/j.neuroimage.2011.06.069)
 
-The corresponding SimNIBS implementation-level definitions are summarized in
-the official [dwi2cond documentation](https://simnibs.github.io/simnibs/build/html/documentation/command_line/dwi2cond.html).
+Upstream implementation definitions are summarized in the official [SimNIBS dwi2cond documentation](https://simnibs.github.io/simnibs/build/html/documentation/command_line/dwi2cond.html).

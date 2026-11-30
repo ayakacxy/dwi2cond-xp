@@ -6,28 +6,28 @@
 
 Release date: 2026-10-14.
 
-This release corrects gradient and tensor-coordinate handling and accelerates preprocessing, registration and QA. CPU remains the default; optional CUDA backends accelerate FNIRT Hessian assembly and PPD.
+v0.4.0 fixes gradient and tensor coordinate handling across the pipeline and substantially accelerates preprocessing, registration, and QA. CPU remains the default backend, with optional CUDA backends for FNIRT Hessian assembly and PPD tensor reorientation.
 
-## Algorithm corrections
+## Algorithm fixes
 
-- Legacy motion correction rotates gradients in the same FSL basis as the final motion transforms.
-- Storage reordering transforms b-vectors, tensor components and column-major gradient-deviation matrices with the image axes.
-- GRE, TOPUP and EDDY consistently handle positive- and negative-determinant image storage at the internal radiological-grid boundary.
-- Affine and dense-warp sampling distinguish header `pixdim` from the world affine. Paths requiring matching scales report an error for a mismatch.
-- PPD and fold QA use the physical Jacobian with target voxel sizes.
-- Conductivity mapping normalizes affine columns separately and applies the selected basis and eigensystem to formal SimNIBS consumers.
-- Windows supports writing a NIfTI back to its input file or hard link.
-- External-field QA uses the prepared field, and final QA completes before publishing the m2m tensor and provenance.
+- Legacy motion correction rotates gradients in the same FSL scaled-mm basis as the final motion transforms.
+- Storage axis reorientation transforms b-vectors, packed tensors, and column-major gradient-deviation matrices together with the image axes.
+- GRE, TOPUP, and EDDY handle positive- and negative-determinant inputs consistently at the internal radiological-grid boundary.
+- Affine and dense-warp sampling separate header `pixdim` from the world affine; paths requiring matching scales report an error when they differ.
+- PPD and fold QA compute the physical Jacobian using target voxel sizes.
+- Conductivity mapping normalizes affine columns individually and passes the selected basis and eigensystem to SimNIBS FEM and lead-field sessions.
+- Windows supports writing a NIfTI back onto its input file or hard link.
+- External-field QA inspects the prepared field, and final QA completes before publishing the `m2m` tensor and provenance.
 
-## Performance changes
+## Performance improvements
 
-Raw preparation and WLS reuse invariant work and reduce large-array copies. Affine and rigid QA registration share read-only pyramids. FNIRT shares spline traversals and uses CSR for its LM working matrix, while retaining the CPU PCG solver. PPD, decomposition and QA process bounded batches.
+Raw preparation and WLS reuse invariant matrices and reduce large temporary copies; affine and rigid QA registrations share read-only image pyramids. FNIRT reuses spline traversals and stores the LM working Hessian in CSR format for the CPU PCG solver. PPD, tensor decomposition, and QA run in bounded batches.
 
-Optional CUDA performs FP64 Hessian accumulation and batched PPD sampling, Jacobians, eigendecomposition and rotation. LM/PCG and file writing remain on CPU.
+Optional CUDA backends perform `float64` Hessian accumulation and batched PPD sampling, Jacobians, eigendecomposition, and rotation, while LM/PCG and file I/O remain on CPU.
 
 ## Migration from v0.3.0
 
-| Setting | Default | Explicit comparison option |
+| Setting | Default | Comparison option |
 | --- | --- | --- |
 | Motion rotation of gradients | `--bvec-mode corrected` | `--bvec-mode compat46` |
 | Storage components | `--component-mode physical` | `--component-mode simnibs46-literal` |
@@ -37,28 +37,26 @@ Optional CUDA performs FP64 Hessian accumulation and batched PPD sampling, Jacob
 | FNIRT Hessian device | `--fnirt-device cpu` | `--fnirt-device cuda` |
 | PPD device | `--ppd-device cpu` | `--ppd-device cuda` |
 
-The stable eigensystem was already the default; this release also applies it to formal SimNIBS consumers. Corrected coordinate handling intentionally changes affected outputs.
+The `stable` eigensystem was already the default in v0.3.0 and now also applies to SimNIBS FEM and lead-field sessions. Because coordinate handling was corrected, affected tensor and field outputs will change relative to v0.3.0.
 
-`compat46` omits motion rotation only. Storage changes still transform gradients in physical component mode. Literal PPD retains physical fold QA. The comparison options are independent of `strict-fsl`/`robust` validity policies and do not disable the GRE/TOPUP/EDDY or publication fixes. See [Inputs](INPUTS.md) for the full conventions.
+`--bvec-mode compat46` omits motion rotation only (storage reorientation still rotates gradients under `--component-mode physical`), and `--jacobian-mode simnibs46-literal` retains physical fold QA. All comparison flags are independent of `strict-fsl`/`robust` validity policies and do not disable GRE/TOPUP/EDDY or publication fixes. See [Inputs](INPUTS.md) for full details.
 
-## CPU and optional GPU use
+## CPU and optional CUDA usage
 
-Install the wheel in Python 3.11; SimNIBS workflows require SimNIBS 4.6.0. [Installation](../../README.md#-installation) covers existing and new environments.
+Install the wheel in Python 3.11 (SimNIBS workflows require SimNIBS 4.6.0; see [Installation](../../README.md#-installation)).
 
-The default pipeline runs on CPU. To request both CUDA backends:
+To enable both CUDA backends on nonlinear registration:
 
 ```bash
 dwi2cond-xp run-pipeline raw_dwi.nii.gz bvals bvecs m2m_subject workflow_gpu --fnirt-device cuda --ppd-device cuda --workers 8
 ```
 
-FNIRT requires Numba CUDA; PPD additionally requires CuPy. Optional GPU libraries are not installed with the base package. These device options also apply to `register-t1-nonlinear` and `run-prefit-pipeline`.
+`--fnirt-device cuda` requires Numba CUDA, and `--ppd-device cuda` additionally requires CuPy (neither is bundled in the base wheel). Both flags also apply to `register-t1-nonlinear` and `run-prefit-pipeline`.
 
-## Measured complete-run performance
+## End-to-end benchmark summary
 
-On Linux with an eight-core Xeon Gold 6230 budget and RTX 2080 Ti, one warm-cache HCP single-shell run took **205.452 s on CPU** and **163.342 s on CUDA**. Host RSS peaks were **6.498 GiB** and **6.723 GiB**, with **8.834 GiB** GPU allocation for the CUDA run.
-
-The run included gradient-deviation correction, `nomoco`, nonlinear T1 registration, QA and m2m publication, with FEM off. It did not time the default legacy preprocessing path. [Benchmarks](BENCHMARKS.md) gives the complete boundary, input, numerical differences and comparison with FSL and the previous release.
+On Linux (8-core Xeon Gold 6230, RTX 2080 Ti), a warm-cache HCP single-shell run (`nomoco`, `grad_dev`, nonlinear T1 registration, QA, and `m2m` publication, with FEM off) took **205.452 s on CPU** (peak host RSS **6.498 GiB**) and **163.342 s on CUDA** (peak host RSS **6.723 GiB**, peak GPU allocation **8.834 GiB**). See [Benchmarks](BENCHMARKS.md) for stage breakdowns and comparisons with v0.3.0 and FSL 6.0.4.
 
 ## Release validation
 
-Linux checks completed **960 tests with no skips**, including configured real FSL and SimNIBS probes, and covered **15,364/15,364 statements**. CPU/CUDA comparison had 61 of 64 artifacts byte-identical and brain-tensor relative L2 `1.8693e-9`. Platform results and numerical reference cases are documented in [Validation](VALIDATION.md).
+Linux testing passed **960 tests** (zero skips, including real FSL 6.0.4 and SimNIBS 4.6.0 probes) with **100% statement coverage** (15,364 / 15,364 statements). In the CPU vs. CUDA comparison, 61 of 64 numerical outputs were byte-identical, with brain-tensor relative L2 difference `1.8693e-9`. See [Validation](VALIDATION.md) for platform checks and numerical reference cases.

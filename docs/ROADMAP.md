@@ -4,19 +4,19 @@
 
 [Documentation](en/README.md) · [Project home](../README.md)
 
-The current release provides the single-shell diffusion-to-conductivity workflow used with SimNIBS 4.6: raw DWI preparation or tensor import, T1 registration, tensor reorientation, conductivity mapping and simulation interfaces.
+`dwi2cond-xp` provides a complete single-shell diffusion-to-conductivity pipeline for SimNIBS 4.6, covering raw DWI preprocessing or pre-fitted tensor import, T1 registration, tensor reorientation, conductivity mapping, and FEM/lead-field interfaces.
 
 ## Maintenance priorities
 
-- Correctness of gradient, tensor and image-coordinate handling.
-- Dependency and platform compatibility.
-- Runtime and memory improvements that preserve the numerical method.
-- Clear installation, input and output documentation.
+- Numerical accuracy in gradient, tensor, and image-coordinate handling.
+- Cross-platform and dependency compatibility (Linux, macOS, Windows).
+- Verified runtime improvements that preserve numerical behavior.
+- Clear installation, input, and output documentation.
 
-CPU is the default. Optional CUDA accelerates FNIRT Hessian assembly and PPD; LM/PCG stays on CPU. The [benchmark report](en/BENCHMARKS.md) records complete-run times and memory use. Further memory optimization is not part of the current work plan.
+CPU remains the default backend, with optional CUDA acceleration for FNIRT Hessian assembly and PPD (LM/PCG stays on CPU). See [Benchmarks](en/BENCHMARKS.md) for current timings and memory profiles.
 
-## Supported scope
+## Scope
 
-The project implements the fixed preprocessing and registration subset used by SimNIBS 4.6. It accepts one nonzero diffusion shell per tensor fit. Wrapped phase unwrapping and arbitrary TOPUP, EDDY or FNIRT configurations require other tools.
+The project targets the preprocessing and registration workflows used by SimNIBS 4.6 with one nonzero shell per tensor fit. Phase unwrapping and arbitrary custom TOPUP, EDDY, or FNIRT configurations fall outside this scope and should be handled with dedicated tools.
 
-Feature proposals should describe the intended acquisition or analysis, expected outputs and a reproducible validation case. Use [GitHub issues](https://github.com/ayakacxy/dwi2cond-xp/issues) to discuss additions. Completed changes are listed in [the changelog](en/CHANGELOG.md).
+Feature proposals are welcome via [GitHub issues](https://github.com/ayakacxy/dwi2cond-xp/issues); please include the target acquisition or analysis use case, expected outputs, and a reproducible test case. Completed releases are tracked in [the changelog](en/CHANGELOG.md).

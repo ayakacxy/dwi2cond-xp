@@ -2,7 +2,7 @@
 
 # dwi2cond-xp
 
-面向 SimNIBS 4.6 的跨平台、运行时无 FSL 的 DTI→电导率流程。
+面向 SimNIBS 4.6 的跨平台、无 FSL 依赖 DTI-电导率构建工具。
 
 [![Release](https://img.shields.io/github/v/release/ayakacxy/dwi2cond-xp?display_name=tag&sort=semver)](https://github.com/ayakacxy/dwi2cond-xp/releases/latest)
 [![CI](https://github.com/ayakacxy/dwi2cond-xp/actions/workflows/ci.yml/badge.svg)](https://github.com/ayakacxy/dwi2cond-xp/actions/workflows/ci.yml)
@@ -34,51 +34,50 @@
 - [文档与社区](#-文档与社区)
 - [引用与许可证](#-引用与许可证)
 
-`dwi2cond-xp` 将单壳层扩散 MRI 转为 SimNIBS 4.6 可用的电导率张量，并提供各向异性 FEM 和先导场接口。原始 DWI、已预处理 DWI 和拟合张量均有对应入口，运行时不需要 FSL。
+`dwi2cond-xp` 将单壳层扩散 MRI 转换为适用于 SimNIBS 4.6 的各向异性电导率张量，并提供对应的 FEM 与先导场接口。支持原始 DWI、已预处理 DWI 和已拟合张量三种入口，全程在 Python 中运行，无需安装 FSL。
 
-CPU 为默认后端，可选 CUDA 加速非线性配准的 Hessian 装配和 PPD。安装和基本流程见下文，完整命令见[使用说明](docs/zh/USAGE.md)。
+默认使用 CPU 计算；可选 CUDA 后端用于加速非线性配准的 Hessian 装配和主方向保持（PPD）张量重定向。下文介绍安装方式与常用命令，完整命令请参考[使用说明](docs/zh/USAGE.md)。
 
 ## ⚡ 验证概览
 
-在 Linux、Xeon Gold 6230、8 个 CPU 核心和 RTX 2080 Ti 上，完整运行结果如下：
+在 Linux（Intel Xeon Gold 6230，8 个 CPU 核心，NVIDIA RTX 2080 Ti）上的热缓存端到端单次实测结果：
 
-| 后端 | 总耗时 | 主机 RSS 峰值 | GPU 分配峰值 |
+| 后端 | 总耗时 | 主机内存峰值（RSS） | GPU 显存分配峰值 |
 | --- | ---: | ---: | ---: |
 | CPU | **205.45 秒** | **6.50 GiB** | — |
 | CUDA | **163.34 秒** | **6.72 GiB** | **8.83 GiB** |
 
-输入为一组 HCP 单壳层数据，包含梯度偏差校正、`nomoco` 预处理和非线性 T1 配准。计时包含启动、计算、QA 和 m2m 张量发布，文件/JIT 缓存已建立，关闭 FEM。每行对应一次运行；此处未计时默认 legacy 预处理路径。完整设置、FSL 对照和数值结果见[性能报告](docs/zh/BENCHMARKS.md)。
+上述实测基于一组 HCP 单壳层数据，执行梯度偏差校正、`nomoco` 预处理、非线性 T1 配准、质控（QA）以及写入 `m2m` 目录（不含 FEM 求解）。完整的测试条件、分阶段耗时以及与 FSL 6.0.4 和 v0.3.0 的对比见[性能报告](docs/zh/BENCHMARKS.md)。
 
-发布验证完成 **960 项测试、无跳过**，覆盖 15,364 条语句，**语句覆盖率 100%**。跨平台 CI 覆盖 Linux、macOS 和 Windows；测试条件和可选参考检查见[验证记录](docs/zh/VALIDATION.md)。
+版本发布测试通过 **960 项测试**（无跳过），覆盖 15,364 条语句，**语句覆盖率 100%**；跨平台 CI 覆盖 Linux、macOS 和 Windows。详细结果见[验证记录](docs/zh/VALIDATION.md)。
 
 ## 🧭 支持范围
 
 ```text
-原始或预处理的单壳层 DWI，或已拟合扩散张量
-  -> 预处理和两次加权最小二乘拟合
-  -> T1 配准和张量重定向
-  -> QA 及写入 CHARM m2m 目录
-  -> scalar / vn / dir / mc 电导率
-  -> SimNIBS FEM 或先导场
+原始或已预处理的单壳层 DWI，或已拟合的扩散张量
+  -> 预处理与两轮加权最小二乘（WLS）拟合
+  -> T1 配准与张量重定向
+  -> QA 检查并写入 CHARM m2m 目录
+  -> scalar / vn / dir / mc 电导率映射
+  -> SimNIBS FEM 仿真或先导场计算
 ```
 
-支持 `nomoco`、两轮 legacy 校正、固定 GRE 场图校正、反向相位编码 TOPUP 和单壳层 EDDY。T1 对齐支持仿射配准和固定 FNIRT/PPD 非线性路径。
+预处理路径与 SimNIBS 4.6 保持一致，涵盖 `nomoco`、两轮 legacy 运动与涡流校正、GRE 场图校正、反向相位编码 TOPUP 和单壳层 EDDY；T1 配准支持仿射对齐及 SimNIBS 4.6 的 FNIRT/PPD 非线性方案。
 
-张量核心使用 Python、NumPy、SciPy、NiBabel、Numba 和 h5py。网格电导率、FEM 和先导场需要 SimNIBS 4.6.0。FSL 仅用于可选数值对照。本项目由社区独立维护。
+张量计算核心基于 Python、NumPy、SciPy、NiBabel、Numba 和 h5py。网格电导率赋值、FEM 仿真和先导场计算需要 SimNIBS 4.6.0；FSL 仅在需要运行可选数值对照时使用。
 
 ## 🧩 电导率模式
 
 | 模式 | 含义 |
 | --- | --- |
-| `scalar` | 每种组织使用固定标量电导率，不使用 DTI。 |
-| `vn` | 保留主方向和各向异性比例，并按组织参考电导率逐位置归一化行列式；这是主要的各向异性模式。 |
-| `dir` | 保留方向、比例及局部强度变化，再进行总体强度校准。 |
-| `mc` | 保留 DTI 驱动的空间平均电导率变化，但局部各向同性；它是强度变化对照。 |
+| `scalar` | 每类组织使用固定标量电导率，不使用 DTI 数据。 |
+| `vn` | 保留张量主方向与各向异性比例，并将局部行列式归一化到组织参考电导率。这是推荐的各向异性模式。 |
+| `dir` | 保留方向、各向异性比例和空间强度变化，再通过单个全局系数进行强度校准。 |
+| `mc` | 使用与 `dir` 相同的空间平均电导率分布，但局部保持各向同性，常用于剥离方向性影响的对照实验。 |
 
 ### 实现公式
 
-下面是本项目实现并与 SimNIBS 4.6 对照的电导率映射公式。对于各向异性组织 $`t`$
-中的单元或体素 $`i`$，把修复后的扩散张量写成
+以下电导率映射公式与 SimNIBS 4.6 保持一致。对于各向异性组织 $`t`$ 中的网格单元或体素 $`i`$，将修复后的扩散张量写为
 
 $$
 \mathbf D_i = \mathbf V_i\mathrm{diag}
@@ -86,8 +85,7 @@ $$
 \qquad d_{i1}\ge d_{i2}\ge d_{i3}>0,
 $$
 
-其中 $`\mathbf V_i`$ 的列是主方向，$`\sigma_t`$ 是组织 $`t`$ 的参考标量电导率，$`w_i`$
-是四面体体积；在不加权的体素计算中取 $`w_i=1`$。
+其中 $`\mathbf V_i`$ 的列向量为主方向，$`\sigma_t`$ 为组织 $`t`$ 的参考标量电导率，$`w_i`$ 为四面体体积（体素级无加权计算时取 $`w_i=1`$）。
 
 #### `vn`：体积归一化各向异性映射
 
@@ -103,12 +101,11 @@ $$
 \det\left(\boldsymbol\Sigma_i^{\mathrm{vn}}\right)^{1/3}=\sigma_t.
 $$
 
-因此，`vn` 保留特征向量和相对各向异性，同时把每个位置的几何平均电导率设为对应
-组织的参考值。这是 Güllmar 等提出并被 SimNIBS 推荐使用的体积归一化映射 [3,4]。
+`vn` 在保留主方向和相对各向异性的同时，将每个位置的几何平均电导率固定为对应组织的参考值 [3,4]。
 
 #### `dir`：直接缩放各向异性映射
 
-先对每种各向异性组织计算体积加权张量尺度
+先计算每种各向异性组织的体积加权张量尺度：
 
 $$
 m_t=
@@ -118,7 +115,7 @@ m_t=
 \right)^{1/3}.
 $$
 
-然后在全部各向异性组织之间联合拟合一个全局缩放因子：
+随后在所有各向异性组织间联合拟合一个全局缩放因子 $`s`$：
 
 $$
 s=\underset{a}{\mathrm{argmin}}
@@ -128,13 +125,11 @@ s=\underset{a}{\mathrm{argmin}}
 \boldsymbol\Sigma_i^{\mathrm{dir}}=s\mathbf D_i.
 $$
 
-该映射保留 DTI 给出的方向、各向异性和空间强度变化。它属于 Tuch 等提出的线性
-扩散率到电导率映射，并对应 Rullmann 等和 Opitz 等使用的直接映射 [1,2,4]。
+该映射同时保留 DTI 给出的主方向、各向异性比例和空间强度变化 [1,2,4]。
 
 #### `mc`：平均电导率对照
 
-`mc` 使用与 `dir` 相同的全局因子 $`s`$，但把每个局部张量替换为具有相同行列式的
-各向同性张量：
+`mc` 沿用 `dir` 拟合的全局因子 $`s`$，但将每个局部张量替换为行列式相等的各向同性张量：
 
 $$
 \boldsymbol\Sigma_i^{\mathrm{mc}}
@@ -142,30 +137,15 @@ $$
 =s\det(\mathbf D_i)^{1/3}\mathbf I.
 $$
 
-所以它保留 DTI 驱动的几何平均电导率空间变化，却移除了方向各向异性。`mc` 是
-DTI 派生的对照模式，而不是各向异性张量场 [4]。
+这样既保留了 DTI 驱动的平均电导率空间分布，又去除了方向各向异性，可作为对照模式 [4]。
 
-三种映射均对支持的输入应用与 SimNIBS 兼容的特征值、最大电导率及各向异性比限制。
-退化输入按各模式的规则处理：非零秩亏 `vn` 张量默认报错；
-默认 `correct_intensity=True` 时，全零各向异性 `dir/mc` 组织因全局尺度无定义而被拒绝；
-显式指定 `--no-correct-intensity` 时改走未校准的保护处理，并接受该输入。`vn` 实际执行
-“归一化→保护规则修正→再次归一化→再次保护规则修正”；如果最后一次修正触及保护阈值，上式中
-理想的行列式等式可能出现轻微偏移。不参与各向异性的组织统一使用
-$`\boldsymbol\Sigma_i=\sigma_t\mathbf I`$。
+三种模式均遵循 SimNIBS 的特征值、最大电导率和各向异性比安全约束；未选为各向异性的组织统一使用 $`\boldsymbol\Sigma_i=\sigma_t\mathbf I`$。`vn` 模式会执行两轮“归一化与边界截断”，若第二轮触发边界截断，最终行列式可能与上述理想等式略有偏差。
 
-非零秩亏张量无法进行 VN 行列式归一化，因此默认明确报错，避免输出 NaN 或
-静默替换缩放系数。`tensor-to-mesh --vn-singular-policy regularize` 是显式的
-数值稳定扩展：先把奇异特征系统投影到配置的最大各向异性比，再执行既有 SimNIBS
-保护规则修正，并在 QA 中记录修复单元数。这是用户显式选择的数值扩展，与 SimNIBS 4.6 原有的秩亏处理不同。
+退化输入与数值选项的处理方式如下：
 
-转换命令、正式 FEM 和先导场默认使用 `--eigensystem-mode stable`，即对称 `eigh` 求解器；
-重复特征值张量仍保持正交、满秩基底。显式指定
-`--eigensystem-mode simnibs46-literal` 时，使用 SimNIBS 4.6 的通用 `eig`
-排序方式，包括重复特征值下可能产生非正交基底的情况；QA JSON 会记录模式和基底
-正交性诊断。正式 FEM 流程仍调用已安装的 SimNIBS SESSION，通过所选实例上的项目内
-电导率适配接入，不修改安装模块。默认 `--basis-mode physical` 分别归一化 affine
-空间列，支持倾斜非等距体素，并拒绝剪切；显式 `simnibs46-literal` 保留上游归一化
-方式供对照。
+- **奇异 `vn` 张量**：非零秩亏张量的行列式为零，无法做体积归一化，因此 `vn` 默认直接报错。如需自动修复，可显式指定 `tensor-to-mesh --vn-singular-policy regularize`，程序会先将奇异谱投影到设定的最大各向异性比，再执行常规安全截断，并在 QA 中记录修复的单元数。
+- **全零 `dir`/`mc` 组织**：默认开启强度校准（`correct_intensity=True`）时，若某各向异性组织全为零则无法拟合全局缩放因子，程序会报错；指定 `--no-correct-intensity` 可切换至未校准的安全路径。
+- **特征分解与坐标基底**：所有流程默认启用 `--eigensystem-mode stable`（采用对称 `eigh`，保证重特征值下仍输出正交基底）与 `--basis-mode physical`（分别归一化仿射矩阵各列，支持倾斜及非等距体素并拒绝剪切变换）。两者均提供 `--*-mode simnibs46-literal` 选项用于与上游行为对照。在 FEM 与先导场运行期间，这些设置仅注入当前 `SESSION` 实例，不会改动本地已安装的 SimNIBS 包。
 
 参考文献：
 
@@ -186,12 +166,11 @@ $`\boldsymbol\Sigma_i=\sigma_t\mathbf I`$。
    stimulation*. NeuroImage. 2011;58(3):849-859.
    [doi:10.1016/j.neuroimage.2011.06.069](https://doi.org/10.1016/j.neuroimage.2011.06.069)
 
-对应的 SimNIBS 实现定义见官方
-[dwi2cond 文档](https://simnibs.github.io/simnibs/build/html/documentation/command_line/dwi2cond.html)。
+SimNIBS 上游实现细节可参考官方 [dwi2cond 文档](https://simnibs.github.io/simnibs/build/html/documentation/command_line/dwi2cond.html)。
 
 ## 🐍 安装
 
-使用 Python 3.11。在已有 SimNIBS 4.6.0 环境中，从[发布页面](https://github.com/ayakacxy/dwi2cond-xp/releases/tag/v0.4.0)下载 wheel 后，保留现有依赖安装：
+本工具基于 Python 3.11。在已有的 SimNIBS 4.6.0 环境中，可从 [v0.4.0 发布页](https://github.com/ayakacxy/dwi2cond-xp/releases/tag/v0.4.0)下载 wheel，并在不改动原有依赖的前提下安装：
 
 ```bash
 conda activate simnibs
@@ -200,7 +179,7 @@ python -m pip install --no-deps dwi2cond_xp-0.4.0-py3-none-any.whl
 dwi2cond-xp --help
 ```
 
-创建独立的完整流程环境：
+如需从源码创建独立的完整流程环境：
 
 ```bash
 conda env create -f environment.yml
@@ -208,21 +187,21 @@ conda activate dwi2cond-xp-simnibs46
 python -m pip install -e .
 ```
 
-仅使用张量处理核心时，可在 Python 3.11 环境中执行 `python -m pip install .`。SimNIBS 仅用于其集成流程，CUDA 依赖为可选。环境配置、GPU 要求和开发安装见[复现说明](docs/zh/REPRODUCIBILITY.md)。
+如果只需要张量计算核心（不调用 SimNIBS 仿真），在任意 Python 3.11 环境中运行 `python -m pip install .` 即可。CUDA 依赖为可选项，需另行安装。详细环境配置见[复现说明](docs/zh/REPRODUCIBILITY.md)。
 
 ## 📥 输入文件与坐标
 
-- DWI、b 值和 b 向量必须与体积顺序对应。张量模型使用 b=0 和一个非零壳层，多壳层数据需显式选壳。
-- 掩膜和可选 HCP/FSL 九分量 `grad_dev` 应与各自图像网格一致。
-- 拟合张量为有限值 `(X,Y,Z,6)` NIfTI，分量为 `Dxx,Dxy,Dxz,Dyy,Dyz,Dzz`。
-- 默认梯度、存储分量、PPD 和张量基底模式保持物理方向，对照模式需显式选择。
-- T1 配准使用完整 CHARM 目录，将 `DTI_coregT1_tensor.nii.gz` 写到 T1 网格。同一被试的图像不一定已经对齐。
+- **DWI 与梯度**：四维 DWI、b 值和 b 向量需按相同的采集卷顺序排列。DTI 模型拟合 `b=0` 与单个非零壳层，多壳层数据需先显式选壳。
+- **掩膜与 `grad_dev`**：脑掩膜和可选的 HCP/FSL 九分量 `grad_dev` 须与对应图像网格一致。
+- **已拟合张量**：有限值 `(X, Y, Z, 6)` NIfTI，分量顺序为 `Dxx, Dxy, Dxz, Dyy, Dyz, Dzz`。
+- **默认坐标约定**：梯度旋转、存储重排、PPD 和张量基底默认均保持物理方向；如需与上游行为对照，可通过显式参数切换。
+- **T1 配准**：需要完整的 CHARM `m2m_<subject>` 目录，并将配准后的 `DTI_coregT1_tensor.nii.gz` 写入 T1 网格。
 
-相位编码轴、支持的校正、掩膜和坐标约定见[输入文件与坐标](docs/zh/INPUTS.md)。
+相位编码轴约定、支持的畸变校正和坐标选项详见[输入文件与坐标](docs/zh/INPUTS.md)。
 
 ## 🚀 最小流程
 
-默认执行 legacy 校正和非线性 T1 配准：
+默认端到端流程（legacy 运动/涡流校正 + 非线性 T1 配准）：
 
 ```bash
 dwi2cond-xp run-pipeline \
@@ -230,7 +209,7 @@ dwi2cond-xp run-pipeline \
   --workers 8
 ```
 
-反向相位编码数据通过同一流程准备 TOPUP 和 EDDY：
+包含反向相位编码数据时（TOPUP + EDDY）：
 
 ```bash
 dwi2cond-xp run-pipeline \
@@ -240,14 +219,14 @@ dwi2cond-xp run-pipeline \
   --readout-seconds 0.05 --phase-encoding-direction y --workers 8
 ```
 
-已拟合张量可从配准阶段进入：
+从已拟合的扩散张量直接进入配准与发布阶段：
 
 ```bash
 dwi2cond-xp run-prefit-pipeline \
   DTI_tensor.nii.gz m2m_subject workflow_outputs --workers 8
 ```
 
-QA 通过后，流程向 m2m 发布张量及来源记录；可恢复的发布错误会还原已接受的文件对。固定 C3 到 C4 仿真可先检查配置：
+QA 通过后，流程会将配准张量及其溯源记录写入 `m2m_subject`（若写入失败会自动回滚到此前校验通过的文件）。预览 C3–C4 固定电极 tDCS 仿真配置：
 
 ```bash
 dwi2cond-xp simulate-tdcs m2m_subject simulation_outputs \
@@ -258,7 +237,7 @@ dwi2cond-xp simulate-tdcs m2m_subject simulation_outputs \
   --cpus 8 --dry-run
 ```
 
-移除 `--dry-run` 后执行求解，各电导率模式使用独立目录。电场输出为 T1 网格的 `Ex,Ey,Ez` 向量 NIfTI，掩膜限定为 WM/GM/CSF 标签 1、2、3。独立准备、拟合和配准命令见[使用说明](docs/zh/USAGE.md)。
+去掉 `--dry-run` 即可执行求解，四种电导率模式请使用各自独立的输出目录。导出的电场为 T1 网格上的 `Ex, Ey, Ez` 向量 NIfTI，掩膜限定为白质/灰质/脑脊液（标签 1、2、3）。各独立阶段命令见[使用说明](docs/zh/USAGE.md)。
 
 ## 🎨 四模式图
 
@@ -270,46 +249,46 @@ dwi2cond-xp compare-fields \
   --view components --plane axial --mask-labels 1 2 3
 ```
 
-行对应 `Ex/Ey/Ez`，列对应 `scalar/vn/dir/mc`，采用同一对称色阶；切片按脑掩膜面积最大的位置选择。
+行依次为 `Ex`、`Ey`、`Ez`，列依次为 `scalar`、`vn`、`dir`、`mc`，使用统一的对称色阶，切片取脑掩膜面积最大的层面：
 
 ![四模式电场分量](docs/images/electric_field_xyz_3x4.png)
 
-幅值图使用相同向量场和同一正值色阶：
+幅值图基于同一组向量场，采用统一的正值色阶：
 
 ![四模式电场幅值](docs/images/electric_field_magnitude_2x2.png)
 
-两图展示项目验证数据中已完成的四模式仿真。
+两幅图均生成自私有 HCP 数据上的四模式验证仿真。
 
 ## ⚡ 先导场支持
 
-`simulate-leadfield` 为四种电导率模式配置 SimNIBS `TDCSLEADFIELD`。原始 HDF5 可导出为 `(N_spatial*3,N_electrode-1)` 的 NumPy 矩阵及 JSON 说明。帽文件的第一个电极作为参考，其余每个电极对应 1 A 基底。
+`simulate-leadfield` 支持在全部四种电导率模式下配置 SimNIBS `TDCSLEADFIELD`。原生 HDF5 结果可导出为 `(N_spatial * 3, N_electrode - 1)` 的 NumPy 矩阵及 JSON 说明文件。电极帽中的第一个电极作为参考，其余每个电极构成一个 1 A 基底。
 
-接口和格式已经测试；公开结果尚不包含全被试、全电极先导场性能测试。具体约定见[SimNIBS 集成](docs/zh/SIMNIBS_INTEGRATION.md)。
+接口调用与输出格式均已通过自动化测试，全被试、全电极的先导场耗时基准尚未开展。详细约定见[SimNIBS 集成](docs/zh/SIMNIBS_INTEGRATION.md)。
 
 ## 🧪 验证结果
 
-验证覆盖图像方向、梯度处理、WLS、固定 GRE/TOPUP/EDDY 路径、仿射/FNIRT 配准、PPD、电导率映射和 SimNIBS 消费端。合成示例包含真实 FSL 6.0.4 与 SimNIBS 4.6.0 对照。
+自动化测试覆盖图像方向、梯度处理、两轮 WLS 拟合、GRE/TOPUP/EDDY 预处理、仿射与 FNIRT 配准、PPD 重定向、电导率映射及 SimNIBS 集成，包含与真实 FSL 6.0.4 和 SimNIBS 4.6.0 的合成数据对照。
 
-完整 CPU/CUDA 对照中，64 项数值产物有 61 项逐字节一致，脑内张量相对 L2 为 `1.8693e-9`，健康 V1 轴向角 P99 为 `1.2074e-6` 度。条件、指标和历史阶段结果见[验证记录](docs/zh/VALIDATION.md)。
+在完整流程的 CPU/CUDA 对照中，64 项数值输出里有 61 项逐字节一致；脑内张量相对 L2 误差为 `1.8693e-9`，非退化各向异性体素的主特征向量（`V1`）轴向夹角 P99 为 `1.2074e-6` 度。完整指标和测试条件见[验证记录](docs/zh/VALIDATION.md)。
 
-真实数据验证使用私有 HCP 数据。仓库提供两份渲染后的比较图，不分发原始影像或被试衍生数据。数据访问须遵守 [WU-Minn HCP 条款](https://hcp-db.humanconnectome.org/study/hcp-young-adult/document/wu-minn-hcp-consortium-open-access-data-use-terms)。
+真实数据验证基于私有 WU-Minn HCP 数据。本仓库仅包含上述两张渲染后的对比图，不分发原始影像或被试衍生数据；数据获取须遵守 [WU-Minn HCP 使用条款](https://hcp-db.humanconnectome.org/study/hcp-young-adult/document/wu-minn-hcp-consortium-open-access-data-use-terms)。
 
 ## 🛣️ 后续路线图
 
-维护工作关注正确性、平台兼容和有测量依据的运行效率改进。支持的流程与当前重点见[项目状态](docs/zh/ROADMAP.md)。
+后续维护聚焦于数值正确性、跨平台兼容性以及经过实测验证的运行效率优化。当前支持范围与工作重点见[项目状态](docs/zh/ROADMAP.md)。
 
 ## 🗂️ 文档与社区
 
 - [文档目录](docs/zh/README.md)
 - [命令示例](docs/zh/USAGE.md)与[输入要求](docs/zh/INPUTS.md)
 - [算法说明](docs/zh/METHODS.md)与[电导率公式](docs/zh/CONDUCTIVITY.md)
-- [验证记录](docs/zh/VALIDATION.md)、[性能报告](docs/zh/BENCHMARKS.md)与[复现方法](docs/zh/REPRODUCIBILITY.md)
+- [验证记录](docs/zh/VALIDATION.md)、[性能报告](docs/zh/BENCHMARKS.md)与[复现说明](docs/zh/REPRODUCIBILITY.md)
 - [版本说明](docs/zh/RELEASE_NOTES_v0.4.0.md)与[更新记录](docs/zh/CHANGELOG.md)
 - [贡献指南](docs/zh/CONTRIBUTING.md)、[使用支持](docs/zh/SUPPORT.md)、[安全政策](docs/zh/SECURITY.md)与[社区行为准则](docs/zh/CODE_OF_CONDUCT.md)
 - [第三方说明](THIRD_PARTY_NOTICES.zh-CN.md)
 
 ## 🙏 引用与许可证
 
-引用本软件时请使用 [CITATION.cff](CITATION.cff)，同时引用 SimNIBS 和流程中使用的扩散处理软件。项目采用 [GPL-3.0-only](LICENSE) 许可，依赖保留各自许可。
+在发表成果中使用 `dwi2cond-xp` 时，请引用 [CITATION.cff](CITATION.cff)，并同时引用 SimNIBS 及流程中使用的扩散图像处理软件。本项目由社区独立维护，采用 [GPL-3.0-only](LICENSE) 许可证，第三方依赖保留各自许可。
 
-验证数据部分由 WU-Minn Human Connectome Project 提供，由 David Van Essen 和 Kamil Ugurbil 领导，获 NIH Blueprint 资金及华盛顿大学 McDonnell Center for Systems Neuroscience 支持。详见 [HCP 引用指南](https://hcp-db.humanconnectome.org/study/hcp-young-adult/document/hcp-citations)。
+验证数据部分由 WU-Minn Human Connectome Project 提供（David Van Essen 与 Kamil Ugurbil 领导，获 NIH Blueprint 及华盛顿大学 McDonnell Center for Systems Neuroscience 支持）。详见 [HCP 引用指南](https://hcp-db.humanconnectome.org/study/hcp-young-adult/document/hcp-citations)。

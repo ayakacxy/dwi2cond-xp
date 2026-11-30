@@ -4,11 +4,11 @@
 
 [Documentation](en/README.md) · [Project home](../README.md)
 
-## Clean environment
+## Environment setup
 
-Use Python 3.11. The numerical stack pins NumPy 2.3.0 and Numba 0.64.0. SimNIBS-facing workflows require SimNIBS 4.6.0; the tensor-processing core can run without it.
+`dwi2cond-xp` targets Python 3.11 with pinned NumPy `2.3.0` and Numba `0.64.0`. SimNIBS-facing workflows require SimNIBS `4.6.0`; the tensor-processing core runs without SimNIBS.
 
-In an existing SimNIBS environment, download the wheel from the [matching release](https://github.com/ayakacxy/dwi2cond-xp/releases/tag/v0.4.0) and install it without replacing the environment's dependencies:
+To install into an existing SimNIBS 4.6.0 environment without altering its dependencies, download the wheel from the [v0.4.0 release page](https://github.com/ayakacxy/dwi2cond-xp/releases/tag/v0.4.0) and run:
 
 ```bash
 conda activate simnibs
@@ -17,7 +17,7 @@ python -c "import simnibs, dwi2cond_xp; assert simnibs.__version__ == '4.6.0'"
 python -m pip check
 ```
 
-`--no-deps` assumes the required versions are already present. For a new full-workflow environment, use the repository's environment file:
+To create a dedicated full-workflow environment from source:
 
 ```bash
 conda env create -f environment.yml
@@ -26,19 +26,19 @@ python -m pip install -e .
 dwi2cond-xp --help
 ```
 
-For the core alone, create a Python 3.11 virtual environment and install the base package:
+If you only need the tensor-processing core, create a Python 3.11 virtual environment and install the base package:
 
 ```bash
 python -m venv .venv
 ```
 
-Activate with `source .venv/bin/activate` on Linux/macOS, or `.venv\Scripts\Activate.ps1` in Windows PowerShell, then run `python -m pip install .`.
+Activate it with `source .venv/bin/activate` (Linux/macOS) or `.venv\Scripts\Activate.ps1` (Windows PowerShell), then run `python -m pip install .`.
 
-### Development and builds
+### Development and packaging
 
-Install `.[test,release,viz]` for the development and release tools. During development, run Ruff and tests for the affected modules. Documentation changes need link, version and example checks. The complete numerical check is `python scripts/run_coverage.py`; it runs the unit suite plus synthetic TOPUP/EDDY/FNIRT CLI paths and enforces 100% statement coverage.
+Install `.[test,release,viz]` for development and release tools. During development, run Ruff and the tests for affected modules; for documentation changes, check links, versions, and examples. The full numerical suite is `python scripts/run_coverage.py`, which runs unit tests plus synthetic TOPUP/EDDY/FNIRT CLI paths and enforces 100% statement coverage.
 
-Build a wheel and source archive with:
+Build and verify distributions with:
 
 ```bash
 python -m build --outdir .work/package/dist
@@ -47,7 +47,7 @@ python scripts/build_release_metadata.py --dist .work/package/dist
 python scripts/verify_release.py --dist .work/package/dist
 ```
 
-Use a project-local temporary directory and caches for build or benchmark work. On Linux/macOS:
+Keeping build and benchmark caches inside `.work/package` avoids polluting system directories. On Linux/macOS:
 
 ```bash
 mkdir -p .work/package/tmp .work/package/cache
@@ -70,20 +70,20 @@ $env:NUMBA_CACHE_DIR = "$workDir/cache/numba"
 $env:MPLCONFIGDIR = "$workDir/cache/matplotlib"
 ```
 
-Downloaded releases contain a wheel, source archive, CycloneDX SBOM and `SHA256SUMS`. Verify the checksums, install the wheel in a separate environment, and check import and CLI help. See [Release process](en/RELEASE_PROCESS.md) for the publishing steps.
+Each release includes a wheel, source archive, CycloneDX SBOM, and `SHA256SUMS`. After downloading, verify checksums, install the wheel in a clean environment, and confirm import and CLI help. See [Release process](en/RELEASE_PROCESS.md) for publishing steps.
 
 ## CPU and optional CUDA
 
-CPU is the default for FNIRT Hessian assembly and PPD. It needs neither CuPy nor a CUDA device. `--fnirt-device cuda` requires Numba CUDA, a working NVIDIA driver and compatible CUDA toolkit. `--ppd-device cuda` additionally requires compatible CuPy. These dependencies are not installed by the base package.
+FNIRT Hessian assembly and PPD run on CPU by default and do not require CUDA or CuPy. Enabling `--fnirt-device cuda` requires Numba CUDA, an NVIDIA driver, and a compatible CUDA toolkit; `--ppd-device cuda` additionally requires CuPy. These optional packages are not installed with the base wheel.
 
-The measured CUDA environment was Linux, RTX 2080 Ti, CUDA 12.8, Numba 0.64.0 and CuPy 14.2.0. These details identify the tested environment. CPU platform checks and GPU measurements are reported separately in [Validation](en/VALIDATION.md) and [Benchmarks](en/BENCHMARKS.md).
+The reference CUDA environment used for testing was Linux, NVIDIA RTX 2080 Ti, CUDA 12.8, Numba 0.64.0, and CuPy 14.2.0. See [Validation](en/VALIDATION.md) and [Benchmarks](en/BENCHMARKS.md) for platform tests and GPU timings.
 
-## Reference tools
+## Optional reference tools
 
-Optional numerical comparisons use a locally installed FSL 6.0.4 and SimNIBS 4.6.0. FSL is not downloaded by CI or used by the runtime. Reference tests report a skip when their external tool is unavailable. The source hashes and comparison artifacts are described in [FSL reference](en/FSL_REFERENCE.md).
+Numerical comparisons against upstream tools use locally installed FSL 6.0.4 and SimNIBS 4.6.0. FSL is neither downloaded by CI nor required at runtime; reference tests skip automatically when those tools are absent. See [FSL reference](en/FSL_REFERENCE.md) for script hashes and comparison fixtures.
 
-## Real data
+## Reproducing real-data runs
 
-Obtain diffusion and anatomical data under their original terms and create the CHARM head model required by the selected workflow. Record the input hashes, shape, shell selection, masks, gradients, coordinate options, solver, thread count, software versions, command and QA outputs.
+Obtain diffusion and anatomical datasets under their respective data-use terms and generate the CHARM head model. To make results reproducible, record input hashes, image shapes, shell selection, masks, gradient handling, coordinate options, solver, thread count, software versions, full commands, and QA manifests.
 
-For a timing comparison, use identical inputs and state whether process startup, JIT compilation, caches, QA, publication and FEM are included. Report repeated runs separately from first calls. Keep data and outputs from different configurations in separate directories. See [Benchmarks](en/BENCHMARKS.md) for the recorded measurements.
+When comparing runtimes, use identical inputs and clearly note whether startup, JIT compilation, caches, QA, publication, and FEM are included; report cold-start and warm-cache runs separately and keep outputs from different configurations in separate directories. See [Benchmarks](en/BENCHMARKS.md) for recorded runs.

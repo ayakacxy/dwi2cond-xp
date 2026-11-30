@@ -34,22 +34,22 @@ Cross-platform, FSL-free DTI-to-conductivity workflows for SimNIBS 4.6.
 - [Documentation and community](#-documentation-and-community)
 - [Citation and license](#-citation-and-license)
 
-`dwi2cond-xp` converts single-shell diffusion MRI into conductivity tensors for SimNIBS 4.6 and provides anisotropic FEM and lead-field interfaces. It accepts raw DWI, preprocessed DWI or fitted tensors, without requiring FSL at runtime.
+`dwi2cond-xp` converts single-shell diffusion MRI into anisotropic conductivity tensors for SimNIBS 4.6 and exposes matching FEM and lead-field interfaces. It accepts raw DWI, preprocessed DWI, or pre-fitted diffusion tensors, and runs in Python without requiring FSL.
 
-CPU is the default. Optional CUDA accelerates nonlinear-registration Hessian assembly and PPD. Installation and the main workflow are shown below; the [usage guide](docs/en/USAGE.md) covers all commands.
+All workflows run on CPU by default. Optional CUDA backends accelerate nonlinear-registration Hessian assembly and PPD tensor reorientation. Installation and common commands are outlined below; see the [usage guide](docs/en/USAGE.md) for the full CLI reference.
 
 ## ⚡ Validation at a glance
 
-Measured complete runs on Linux with a Xeon Gold 6230, eight CPU cores and an RTX 2080 Ti:
+End-to-end warm-cache runs on Linux (Intel Xeon Gold 6230, 8 CPU cores, NVIDIA RTX 2080 Ti):
 
 | Backend | Wall time | Peak host RSS | Peak GPU allocation |
 | --- | ---: | ---: | ---: |
 | CPU | **205.45 s** | **6.50 GiB** | — |
 | CUDA | **163.34 s** | **6.72 GiB** | **8.83 GiB** |
 
-The input is one HCP single-shell dataset with gradient-deviation correction, `nomoco` preprocessing and nonlinear T1 registration. Timing includes startup, computation, QA and m2m tensor publication, with warm file/JIT caches and FEM disabled. Each row is one run. The default legacy preprocessing path was not timed here. Full settings, FSL comparisons and numerical results are in [Benchmarks](docs/en/BENCHMARKS.md).
+These single-run timings used an HCP single-shell dataset with gradient-deviation correction, `nomoco` preprocessing, nonlinear T1 registration, QA, and `m2m` publication (FEM disabled). Full experimental conditions, stage breakdowns, and comparisons against FSL 6.0.4 and v0.3.0 are reported in [Benchmarks](docs/en/BENCHMARKS.md).
 
-The release validation completed **960 tests with no skips** and **100% statement coverage** across 15,364 statements. Cross-platform CI covers Linux, macOS and Windows. Test conditions and optional reference checks are listed in [Validation](docs/en/VALIDATION.md).
+Release testing passed **960 tests** (zero skips) with **100% statement coverage** across 15,364 statements, alongside cross-platform CI on Linux, macOS, and Windows. See [Validation](docs/en/VALIDATION.md) for details.
 
 ## 🧭 Scope
 
@@ -58,28 +58,26 @@ raw or preprocessed single-shell DWI, or a fitted diffusion tensor
   -> preprocessing and two-pass WLS fitting
   -> T1 registration and tensor reorientation
   -> QA and publication to the CHARM m2m directory
-  -> scalar / vn / dir / mc conductivity
-  -> SimNIBS FEM or lead field
+  -> scalar / vn / dir / mc conductivity mapping
+  -> SimNIBS FEM or lead-field calculation
 ```
 
-Supported preprocessing includes `nomoco`, two-pass legacy correction, fixed GRE fieldmap correction, reverse-PE TOPUP and single-shell EDDY. T1 alignment supports affine registration and the fixed FNIRT/PPD nonlinear path.
+Supported preprocessing paths match the SimNIBS 4.6 workflows: `nomoco`, two-pass legacy motion/eddy correction, GRE fieldmap correction, reverse-PE TOPUP, and single-shell EDDY. T1 registration supports affine alignment and the SimNIBS 4.6 FNIRT/PPD nonlinear schedule.
 
-The tensor core uses Python, NumPy, SciPy, NiBabel, Numba and h5py. Mesh conductivity, FEM and lead fields require SimNIBS 4.6.0. FSL is used only for optional numerical comparisons. This is an independent community project.
+The tensor-processing core relies on Python, NumPy, SciPy, NiBabel, Numba, and h5py. Mesh conductivity, FEM, and lead-field workflows require SimNIBS 4.6.0. FSL is needed only if you wish to run optional numerical reference comparisons.
 
 ## 🧩 Conductivity modes
 
 | Mode | Meaning |
 | --- | --- |
 | `scalar` | Fixed scalar conductivity per tissue; does not use DTI. |
-| `vn` | Preserves tensor direction and anisotropy ratio, then normalizes the determinant locally to the tissue reference conductivity. This is the primary anisotropic mode. |
-| `dir` | Preserves direction, anisotropy ratio, and spatial intensity variation, followed by global intensity calibration. |
-| `mc` | DTI-driven spatially varying mean conductivity made locally isotropic; a control for intensity variation, not directional anisotropy. |
+| `vn` | Preserves tensor direction and anisotropy ratio while normalizing the local determinant to the tissue reference conductivity. Recommended default for anisotropic modeling. |
+| `dir` | Preserves direction, anisotropy ratio, and spatial intensity variation, scaled by a single global calibration factor. |
+| `mc` | Locally isotropic tensors sharing the same spatially varying geometric-mean conductivity as `dir`; useful as a control for intensity variation without directional anisotropy. |
 
 ### Implemented equations
 
-The equations below are the mappings implemented by this project and matched
-against SimNIBS 4.6. For element or voxel $`i`$ in anisotropic tissue $`t`$, write
-the repaired diffusion tensor as
+The equations below match the conductivity mappings implemented in SimNIBS 4.6. For element or voxel $`i`$ in anisotropic tissue $`t`$, write the repaired diffusion tensor as
 
 $$
 \mathbf D_i = \mathbf V_i\mathrm{diag}
@@ -87,14 +85,11 @@ $$
 \qquad d_{i1}\ge d_{i2}\ge d_{i3}>0,
 $$
 
-where $`\mathbf V_i`$ contains the principal directions, $`\sigma_t`$ is the
-reference scalar conductivity of tissue $`t`$, and $`w_i`$ is the tetrahedron
-volume (or one for an unweighted voxel calculation).
+where $`\mathbf V_i`$ holds the principal directions, $`\sigma_t`$ is the reference scalar conductivity of tissue $`t`$, and $`w_i`$ is the tetrahedron volume (or $`1`$ for unweighted voxel calculations).
 
 #### `vn`: volume-normalized anisotropic mapping
 
-Define the local geometric mean $`g_i=(d_{i1}d_{i2}d_{i3})^{1/3}`$. The core
-mapping is
+With local geometric mean $`g_i=(d_{i1}d_{i2}d_{i3})^{1/3}`$, the mapping is
 
 $$
 \boldsymbol\Sigma_i^{\mathrm{vn}}
@@ -106,14 +101,11 @@ $$
 \det\left(\boldsymbol\Sigma_i^{\mathrm{vn}}\right)^{1/3}=\sigma_t.
 $$
 
-Thus `vn` preserves eigenvectors and relative anisotropy while setting the
-geometric mean conductivity locally to the tissue reference. This is the
-volume-normalized construction described by Güllmar et al. and used as the
-recommended anisotropic mapping in SimNIBS [3,4].
+`vn` preserves principal directions and relative anisotropy while fixing the local geometric-mean conductivity to the tissue reference value [3,4].
 
 #### `dir`: directly scaled anisotropic mapping
 
-For every anisotropic tissue, first compute the volume-weighted tensor scale
+For each anisotropic tissue, compute the volume-weighted tensor scale
 
 $$
 m_t=
@@ -123,7 +115,7 @@ m_t=
 \right)^{1/3}.
 $$
 
-One global factor is then fitted jointly across the anisotropic tissues:
+A single global factor $`s`$ is then fitted jointly across all anisotropic tissues:
 
 $$
 s=\underset{a}{\mathrm{argmin}}
@@ -133,14 +125,11 @@ s=\underset{a}{\mathrm{argmin}}
 \boldsymbol\Sigma_i^{\mathrm{dir}}=s\mathbf D_i.
 $$
 
-This retains DTI-driven direction, anisotropy, and spatial magnitude. It is the
-linear diffusion-to-conductivity family introduced by Tuch et al. and used in
-the direct mappings described by Rullmann et al. and Opitz et al. [1,2,4].
+This retains DTI-derived direction, anisotropy, and spatial magnitude variations [1,2,4].
 
 #### `mc`: mean-conductivity control
 
-`mc` uses the same fitted factor $`s`$ as `dir`, but replaces every local tensor
-by an isotropic tensor with the same determinant:
+`mc` uses the same global factor $`s`$ as `dir`, replacing each local tensor with an isotropic tensor of equal determinant:
 
 $$
 \boldsymbol\Sigma_i^{\mathrm{mc}}
@@ -148,44 +137,15 @@ $$
 =s\det(\mathbf D_i)^{1/3}\mathbf I.
 $$
 
-It therefore preserves the DTI-driven spatial variation in geometric-mean
-conductivity while removing directional anisotropy. `mc` is a DTI-derived
-control mode, not an anisotropic tensor field [4].
+This isolates spatial variation in mean conductivity from directional anisotropy [4].
 
-All three mappings apply the documented SimNIBS-compatible eigenvalue, maximum
-conductivity, and anisotropy-ratio rules for their supported inputs. Degenerate
-inputs follow mode-specific failure policies rather than one universal repair:
-nonzero rank-deficient `vn` tensors fail by default. With the default
-`correct_intensity=True`, an all-zero anisotropic `dir`/`mc` tissue is rejected
-because its global scale is undefined; explicit `--no-correct-intensity` uses
-the non-calibrated safety path and accepts that input. `vn` performs
-normalization, safety correction, renormalization, and a second safety
-correction; a bound-triggered final correction can therefore slightly perturb
-the ideal determinant equality above. Tissues not selected for anisotropy use
-$`\boldsymbol\Sigma_i=\sigma_t\mathbf I`$.
+All three modes enforce SimNIBS-compatible eigenvalue, maximum-conductivity, and anisotropy-ratio bounds; tissues outside the anisotropic set use $`\boldsymbol\Sigma_i=\sigma_t\mathbf I`$. In `vn`, normalization and bound clamping are applied in two passes, so clamping on the second pass can slightly shift the exact determinant equality above.
 
-A nonzero rank-deficient tensor has no defined VN determinant normalization.
-The default policy therefore raises an explicit error instead of emitting NaN
-or silently substituting a scale. `tensor-to-mesh --vn-singular-policy
-regularize` is an opt-in numerical-stability extension: it projects the
-singular eigensystem to the configured anisotropy bound before the existing
-SimNIBS safety passes and records the repaired-element count in QA. This
-extension is explicit and is not presented as the literal SimNIBS 4.6
-rank-deficient branch.
+Degenerate inputs are handled explicitly by mode:
 
-The converter, formal FEM, and lead-field workflows use
-`--eigensystem-mode stable` by default. This
-selects the symmetric `eigh` solver and keeps repeated-eigenvalue tensors on an
-orthogonal, full-rank basis. `--eigensystem-mode simnibs46-literal` is an
-explicit compatibility mode that reproduces SimNIBS 4.6's general `eig`
-ordering, including its non-orthogonal repeated-eigenvalue edge output; the QA
-JSON records the selected mode and basis-orthogonality diagnostics. Formal FEM
-workflow runs use the installed SimNIBS SESSION with a project-local
-conductivity hook on the selected instance; installed modules are unchanged.
-The default `--basis-mode physical` normalizes spatial affine columns
-separately, supporting oblique unequal-sized voxels while rejecting shear.
-Explicit `--basis-mode simnibs46-literal` retains the upstream normalization
-for comparison.
+- **Singular `vn` tensors**: A nonzero rank-deficient tensor has zero determinant and cannot be volume-normalized, so `vn` raises an error by default. Passing `tensor-to-mesh --vn-singular-policy regularize` projects singular spectra to the configured anisotropy bound before the standard safety passes and logs the repaired count in QA.
+- **All-zero `dir`/`mc` tissues**: With default intensity calibration (`correct_intensity=True`), an all-zero anisotropic tissue leaves the global scale undefined and raises an error. Passing `--no-correct-intensity` switches to the uncalibrated safety path.
+- **Eigensystem and coordinate basis**: All workflows default to `--eigensystem-mode stable` (symmetric `eigh`, guaranteeing an orthogonal basis even for repeated eigenvalues) and `--basis-mode physical` (normalizing affine columns individually for oblique, anisotropic voxels while rejecting shear). Both have `--*-mode simnibs46-literal` options for direct upstream comparison. During FEM and lead-field runs, these settings are injected per `SESSION` instance without modifying the installed SimNIBS package.
 
 References:
 
@@ -206,12 +166,11 @@ References:
    stimulation*. NeuroImage. 2011;58(3):849-859.
    [doi:10.1016/j.neuroimage.2011.06.069](https://doi.org/10.1016/j.neuroimage.2011.06.069)
 
-The corresponding SimNIBS implementation-level definitions are summarized in
-the official [dwi2cond documentation](https://simnibs.github.io/simnibs/build/html/documentation/command_line/dwi2cond.html).
+Implementation details for SimNIBS's upstream mapping are described in the official [dwi2cond documentation](https://simnibs.github.io/simnibs/build/html/documentation/command_line/dwi2cond.html).
 
 ## 🐍 Installation
 
-Use Python 3.11. In an existing SimNIBS 4.6.0 environment, download the wheel from the [Release page](https://github.com/ayakacxy/dwi2cond-xp/releases/tag/v0.4.0) and install it while retaining that environment's dependencies:
+`dwi2cond-xp` targets Python 3.11. To add it to an existing SimNIBS 4.6.0 environment without altering its dependencies, download the wheel from the [v0.4.0 Release page](https://github.com/ayakacxy/dwi2cond-xp/releases/tag/v0.4.0) and run:
 
 ```bash
 conda activate simnibs
@@ -220,7 +179,7 @@ python -m pip install --no-deps dwi2cond_xp-0.4.0-py3-none-any.whl
 dwi2cond-xp --help
 ```
 
-For a separate full-workflow environment:
+To create a dedicated full-workflow environment from source:
 
 ```bash
 conda env create -f environment.yml
@@ -228,21 +187,21 @@ conda activate dwi2cond-xp-simnibs46
 python -m pip install -e .
 ```
 
-For the tensor-processing core, install the base package in a Python 3.11 environment with `python -m pip install .`. SimNIBS is needed only for its integration workflows. CUDA dependencies are optional. Environment setup, GPU requirements and development installation are described in [Reproducibility](docs/en/REPRODUCIBILITY.md).
+If you only need the tensor-processing core (without SimNIBS FEM or lead fields), run `python -m pip install .` in any Python 3.11 environment. Optional CUDA packages are installed separately. See [Reproducibility](docs/en/REPRODUCIBILITY.md) for full setup and GPU instructions.
 
 ## 📥 Input files and coordinates
 
-- DWI, b-values and b-vectors must describe the same ordered volumes. The tensor model uses b=0 and one nonzero shell; select a shell explicitly for multishell data.
-- Masks and optional HCP/FSL nine-component `grad_dev` must match their image grids.
-- A fitted tensor is a finite `(X,Y,Z,6)` NIfTI ordered `Dxx,Dxy,Dxz,Dyy,Dyz,Dzz`.
-- The default gradient, storage-component, PPD and tensor-basis modes preserve physical directions. Comparison modes are explicit options.
-- T1 registration uses a complete CHARM directory and writes `DTI_coregT1_tensor.nii.gz` on its T1 grid. Shared subject identity does not imply image alignment.
+- **DWI and gradients**: 4-D DWI, b-values, and b-vectors must follow the same volume order. The DTI model fits `b=0` plus one nonzero shell; extract a single shell first for multishell acquisitions.
+- **Masks and `grad_dev`**: Brain masks and optional 9-component HCP/FSL `grad_dev` volumes must match their corresponding image grids.
+- **Pre-fitted tensors**: Finite `(X, Y, Z, 6)` NIfTI volumes ordered as `Dxx, Dxy, Dxz, Dyy, Dyz, Dzz`.
+- **Coordinate defaults**: Gradient rotation, storage-axis reorientation, PPD, and tensor-basis modes all preserve physical directions by default; upstream comparison modes are available as explicit flags.
+- **T1 registration**: Requires a complete CHARM `m2m_<subject>` directory and writes `DTI_coregT1_tensor.nii.gz` onto the T1 grid.
 
-See [Input files and coordinates](docs/en/INPUTS.md) for phase-encoding axes, supported corrections, masks and coordinate conventions.
+See [Input files and coordinates](docs/en/INPUTS.md) for phase-encoding conventions, supported distortion corrections, and coordinate options.
 
 ## 🚀 Minimal workflow
 
-Run the default legacy correction and nonlinear T1 registration:
+Default end-to-end run (legacy motion/eddy correction + nonlinear T1 registration):
 
 ```bash
 dwi2cond-xp run-pipeline \
@@ -250,7 +209,7 @@ dwi2cond-xp run-pipeline \
   --workers 8
 ```
 
-For reverse-PE data, prepare TOPUP and EDDY through the same workflow:
+With reverse phase-encoding data (TOPUP + EDDY):
 
 ```bash
 dwi2cond-xp run-pipeline \
@@ -260,14 +219,14 @@ dwi2cond-xp run-pipeline \
   --readout-seconds 0.05 --phase-encoding-direction y --workers 8
 ```
 
-A pre-fitted tensor can enter at the registration stage:
+Starting from a pre-fitted diffusion tensor:
 
 ```bash
 dwi2cond-xp run-prefit-pipeline \
   DTI_tensor.nii.gz m2m_subject workflow_outputs --workers 8
 ```
 
-After QA passes, the workflow publishes the tensor and its provenance into m2m. Recoverable publication failures restore the accepted pair. To run a fixed C3-to-C4 simulation, first check the configuration:
+Once QA passes, the workflow publishes the registered tensor and its provenance record into `m2m_subject` (rolling back to the previous validated files if a write fails). To preview a C3–C4 tDCS simulation configuration:
 
 ```bash
 dwi2cond-xp simulate-tdcs m2m_subject simulation_outputs \
@@ -278,7 +237,7 @@ dwi2cond-xp simulate-tdcs m2m_subject simulation_outputs \
   --cpus 8 --dry-run
 ```
 
-Remove `--dry-run` to solve. Use separate directories for each conductivity mode. E-field output is a T1-grid vector NIfTI ordered `Ex,Ey,Ez`, masked to WM/GM/CSF labels 1, 2 and 3. Standalone preparation, fitting and registration commands are in [Usage](docs/en/USAGE.md).
+Drop `--dry-run` to run the solver, using a separate output directory for each conductivity mode. The exported electric field is a T1-grid vector NIfTI (`Ex, Ey, Ez`) masked to WM/GM/CSF (labels 1, 2, 3). Standalone stage commands are documented in [Usage](docs/en/USAGE.md).
 
 ## 🎨 Voxel-level comparison
 
@@ -290,46 +249,46 @@ dwi2cond-xp compare-fields \
   --view components --plane axial --mask-labels 1 2 3
 ```
 
-Rows show `Ex/Ey/Ez`; columns show `scalar/vn/dir/mc` with a shared symmetric scale. Slice selection uses maximum brain-mask area.
+Rows show `Ex`, `Ey`, and `Ez`; columns show `scalar`, `vn`, `dir`, and `mc` on a shared symmetric color scale, sliced at the largest brain-mask cross-section:
 
 ![Four-mode electric-field components](docs/images/electric_field_xyz_3x4.png)
 
-The magnitude view uses the same vector fields and one positive scale:
+The magnitude view displays the same vector fields on a shared positive scale:
 
 ![Four-mode electric-field magnitude](docs/images/electric_field_magnitude_2x2.png)
 
-These figures illustrate a completed four-mode simulation from the project's validation data.
+Both figures were generated from a four-mode validation simulation on private HCP data.
 
 ## ⚡ Lead-field support
 
-`simulate-leadfield` configures SimNIBS `TDCSLEADFIELD` for all four conductivity modes. Native HDF5 output can be exported as a NumPy matrix shaped `(N_spatial*3,N_electrode-1)` with a JSON description. The first cap electrode is the reference; each other electrode defines a 1 A basis.
+`simulate-leadfield` configures SimNIBS `TDCSLEADFIELD` across all four conductivity modes. Native HDF5 outputs can be exported as a NumPy array of shape `(N_spatial * 3, N_electrode - 1)` alongside a JSON manifest. The first cap electrode serves as the reference, with each remaining electrode providing a 1 A basis.
 
-The interface and formats are tested. A full-subject, all-electrode lead-field benchmark is not part of the published results. See [SimNIBS integration](docs/en/SIMNIBS_INTEGRATION.md).
+Interfaces and output formats are covered by automated tests; full-subject lead-field timing benchmarks have not yet been collected. See [SimNIBS integration](docs/en/SIMNIBS_INTEGRATION.md) for format conventions.
 
 ## 🧪 Validation evidence
 
-Validation covers image orientation, gradient handling, WLS, fixed GRE/TOPUP/EDDY paths, affine/FNIRT registration, PPD, conductivity mappings and SimNIBS consumers. Synthetic cases include comparisons with real FSL 6.0.4 and SimNIBS 4.6.0.
+Automated tests cover image orientation, gradient handling, two-pass WLS fitting, GRE/TOPUP/EDDY preprocessing, affine and FNIRT registration, PPD reorientation, conductivity mapping, and SimNIBS integration, including synthetic comparisons against FSL 6.0.4 and SimNIBS 4.6.0.
 
-On the measured complete CPU/CUDA workflow, 61 of 64 numerical artifacts were byte-identical. Brain-tensor relative L2 was `1.8693e-9`; healthy V1 axial-angle P99 was `1.2074e-6` degrees. The [validation record](docs/en/VALIDATION.md) gives conditions, metrics and historical stage results.
+In the full-pipeline CPU vs. CUDA comparison, 61 of 64 numerical outputs were byte-identical, with brain-tensor relative L2 difference `1.8693e-9` and P99 principal-eigenvector (`V1`) axial angle difference `1.2074e-6` degrees across non-degenerate anisotropic voxels. Full metrics and test conditions are documented in [Validation](docs/en/VALIDATION.md).
 
-Real-data validation uses private HCP data. The repository distributes the two rendered comparison figures, but no source images or subject derivatives. Data access follows the [WU-Minn HCP terms](https://hcp-db.humanconnectome.org/study/hcp-young-adult/document/wu-minn-hcp-consortium-open-access-data-use-terms).
+Real-data validation uses private WU-Minn HCP data; the repository includes only the two rendered comparison figures above, with no source images or subject derivatives. Data access is governed by the [WU-Minn HCP terms](https://hcp-db.humanconnectome.org/study/hcp-young-adult/document/wu-minn-hcp-consortium-open-access-data-use-terms).
 
 ## 🛣️ Roadmap
 
-Maintenance focuses on correctness, platform compatibility and measured runtime improvements. The supported workflows and current priorities are in [Project status](docs/en/ROADMAP.md).
+Ongoing maintenance prioritizes numerical correctness, cross-platform compatibility, and verified runtime optimizations. See [Project status](docs/en/ROADMAP.md) for current scope and priorities.
 
 ## 🗂️ Documentation and community
 
 - [Documentation index](docs/en/README.md)
 - [Commands](docs/en/USAGE.md) and [input requirements](docs/en/INPUTS.md)
 - [Methods](docs/en/METHODS.md) and [conductivity equations](docs/en/CONDUCTIVITY.md)
-- [Validation](docs/en/VALIDATION.md), [benchmarks](docs/en/BENCHMARKS.md) and [reproducibility](docs/en/REPRODUCIBILITY.md)
+- [Validation](docs/en/VALIDATION.md), [benchmarks](docs/en/BENCHMARKS.md), and [reproducibility](docs/en/REPRODUCIBILITY.md)
 - [Release notes](docs/en/RELEASE_NOTES_v0.4.0.md) and [changelog](docs/en/CHANGELOG.md)
-- [Contributing](docs/en/CONTRIBUTING.md), [support](docs/en/SUPPORT.md), [security](docs/en/SECURITY.md) and [code of conduct](docs/en/CODE_OF_CONDUCT.md)
+- [Contributing](docs/en/CONTRIBUTING.md), [support](docs/en/SUPPORT.md), [security](docs/en/SECURITY.md), and [code of conduct](docs/en/CODE_OF_CONDUCT.md)
 - [Third-party notices](THIRD_PARTY_NOTICES.md)
 
 ## 🙏 Citation and license
 
-Please cite this software using [CITATION.cff](CITATION.cff), together with SimNIBS and the diffusion-processing software used in your workflow. The project is licensed under [GPL-3.0-only](LICENSE); dependencies retain their own licenses.
+If you use `dwi2cond-xp` in published work, please cite [CITATION.cff](CITATION.cff) along with SimNIBS and any diffusion-processing tools used in your pipeline. This project is an independent community effort licensed under [GPL-3.0-only](LICENSE); third-party dependencies retain their respective licenses.
 
 Validation data were provided in part by the WU-Minn Human Connectome Project, led by David Van Essen and Kamil Ugurbil, supported by NIH Blueprint funding and the McDonnell Center for Systems Neuroscience at Washington University. See [HCP citation guidance](https://hcp-db.humanconnectome.org/study/hcp-young-adult/document/hcp-citations).

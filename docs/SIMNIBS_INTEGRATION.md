@@ -4,22 +4,22 @@
 
 [Documentation](en/README.md) · [Project home](../README.md)
 
-Simulation commands use a complete SimNIBS 4.6 CHARM head model in `m2m_<subject>`. The tensor workflow itself can run without SimNIBS; mesh conductivity, FEM and lead fields require exactly SimNIBS 4.6.0.
+Simulation commands operate on a complete SimNIBS 4.6 CHARM head model (`m2m_<subject>`). The tensor-processing core runs without SimNIBS, whereas mesh conductivity mapping, FEM, and lead-field workflows require SimNIBS 4.6.0.
 
-## Head model
+## Head model inputs
 
-The simulation inputs are the resolved head mesh, T1, `final_tissues.nii.gz` and an EEG cap. Anisotropic modes also need `DTI_coregT1_tensor.nii.gz` on the T1 grid. If the standard mesh name is absent and exactly one mesh exists, it is supplied explicitly to the SimNIBS session.
+Simulations require the head mesh, T1 image, `final_tissues.nii.gz`, and an EEG cap file. Anisotropic modes additionally require `DTI_coregT1_tensor.nii.gz` on the T1 grid. If the default subject mesh filename is absent and the directory contains a single `.msh` file, it is passed explicitly to the SimNIBS session.
 
-## Fixed montage
+## Fixed-montage tDCS
 
-`simulate-tdcs` creates a SimNIBS `SESSION`. Pardiso is the default solver, and each conductivity mode receives its own output directory and manifest. The selected eigensystem and tensor basis are applied through an instance-local adapter; the installed SimNIBS modules are not modified.
+`simulate-tdcs` creates a SimNIBS `SESSION` (defaulting to the Pardiso solver) and writes each conductivity mode to its own output directory with a manifest. The selected eigensystem and tensor basis are applied via an instance-local adapter without altering installed SimNIBS modules.
 
-The T1-grid vector E-field NIfTI uses final-axis order `Ex,Ey,Ez`. Mapping and the final mask use WM, GM and CSF labels 1, 2 and 3; values outside these tissues are zero. See [Usage](en/USAGE.md) for a dry-run and solver example.
+The exported T1-grid vector electric field is ordered `Ex, Ey, Ez` along the last axis and masked to WM, GM, and CSF (labels 1, 2, and 3; voxels outside these tissues are zero). See [Usage](en/USAGE.md) for dry-run and solve examples.
 
 ## Lead field
 
-`simulate-leadfield` configures `TDCSLEADFIELD` for `scalar`, `vn`, `dir` or `mc`. The native HDF5 shape is `(N_basis,N_spatial,3)`. The first cap electrode is the reference; each remaining electrode supplies a 1 A basis.
+`simulate-leadfield` configures `TDCSLEADFIELD` for `scalar`, `vn`, `dir`, or `mc`. The native HDF5 array has shape `(N_basis, N_spatial, 3)`: the first electrode in the cap serves as the reference, and each remaining electrode provides a 1 A basis.
 
-Optional NumPy export reshapes the result to `(N_spatial*3,N_basis)`. The JSON manifest records electrode order, reference, units, spatial sampling, component order, tensor, mode and solver. ROI and avoid masks are separate Boolean NPY files; mesh labels are preserved.
+Optional NumPy export reshapes the matrix to `(N_spatial * 3, N_basis)` and writes a JSON manifest recording electrode order, reference electrode, units, spatial sampling, component order, tensor path, mode, and solver. ROI and avoid masks are saved as separate Boolean `.npy` files while preserving mesh labels.
 
-Interface and format checks cover this path. The published validation does not include a full-subject all-electrode lead-field benchmark. Numerical and FEM results are listed in [Validation](en/VALIDATION.md).
+Interfaces and output formats are covered by automated tests; full-subject all-electrode lead-field benchmarks have not yet been collected. See [Validation](en/VALIDATION.md) for recorded FEM and numerical results.
