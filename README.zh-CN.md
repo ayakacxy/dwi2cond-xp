@@ -273,11 +273,11 @@ dwi2cond-xp compare-fields \
 
 真实数据验证基于私有 WU-Minn HCP 数据。本仓库仅包含上述两张渲染后的对比图，不分发原始影像或被试衍生数据；数据获取须遵守 [WU-Minn HCP 使用条款](https://hcp-db.humanconnectome.org/study/hcp-young-adult/document/wu-minn-hcp-consortium-open-access-data-use-terms)。
 
-## 🛣️ 后续路线图
+## 🎯 后续路线图
 
 后续维护聚焦于数值正确性、跨平台兼容性以及经过实测验证的运行效率优化。当前支持范围与工作重点见[项目状态](docs/zh/ROADMAP.md)。
 
-## 🗂️ 文档与社区
+## 📂 文档与社区
 
 - [文档目录](docs/zh/README.md)
 - [命令示例](docs/zh/USAGE.md)与[输入要求](docs/zh/INPUTS.md)
