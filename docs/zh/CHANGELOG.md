@@ -8,6 +8,19 @@
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-02
+
+### 概述
+
+按领域分层对包结构、CLI 与测试目录进行系统性整理与模块化重构，实现高内聚、低耦合，同时保持全部算法逻辑与数值结果完全不变。
+
+### 调整
+
+- 将共享底层原语（`io`、`runtime`、`tensor`、`transforms`、`orientation`、`image_ops`、`resampling`、`pipeline`）沉淀至 `dwi2cond_xp.core`，彻底消除跨层反向依赖。
+- 将顶层领域模块归类为 `dwi2cond_xp.dti`、`dwi2cond_xp.simnibs`（合并 `simnibs_adapter` 与 `simnibs_tensor_consumer`）及 `dwi2cond_xp.viz`。
+- 将 `dwi2cond_xp.preprocessing` 重组为 `registration/`（含独立 `backends/cuda/` 可选 CUDA 后端及合并后的 `flirt_cost`）、`distortion/`（将 `eddy` 拆分为 `eddy_gp`、`eddy_warp` 与 `eddy`）及 `workflows/`。
+- 将单文件 CLI 拆分为 `dwi2cond_xp.cli` 子命令模块（`dti_commands`、`preprocess_commands`），同时保留 `dwi2cond-xp` 命令入口与惰性公开导出接口。
+- 将测试套件按领域整理至 `core/`、`dti/`、`simnibs/`、`viz/`、`preprocessing/`、`release/` 子目录。
 - 优化双语文档表述，提升可读性与流畅度。
 
 ## [0.4.0] - 2026-10-14
@@ -69,6 +82,7 @@
 
 v0.1.0–v0.3.0 标签于 2026-08-29 重新发布以更新文档和元数据，v0.3.0 标签于 2026-08-30 在第四轮复核后更新。所有审计报告、整改记录及标签基线均保留在仓库中。
 
+[0.5.0]: https://github.com/ayakacxy/dwi2cond-xp/releases/tag/v0.5.0
 [0.4.0]: https://github.com/ayakacxy/dwi2cond-xp/releases/tag/v0.4.0
 [0.3.0]: https://github.com/ayakacxy/dwi2cond-xp/releases/tag/v0.3.0
 [0.2.0]: https://github.com/ayakacxy/dwi2cond-xp/releases/tag/v0.2.0

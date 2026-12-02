@@ -6,10 +6,10 @@ from importlib import import_module
 
 
 _LAZY_EXPORTS: dict[str, tuple[str, str]] = {
-    "fit_tensor_wls": (".tensor_fit", "fit_tensor_wls"),
-    "form_design_matrix": (".tensor_fit", "form_design_matrix"),
-    "load_gradients": (".gradients", "load_gradients"),
-    "select_dti_volumes": (".gradients", "select_dti_volumes"),
+    "fit_tensor_wls": (".dti.fit", "fit_tensor_wls"),
+    "form_design_matrix": (".dti.fit", "form_design_matrix"),
+    "load_gradients": (".dti.gradients", "load_gradients"),
+    "select_dti_volumes": (".dti.gradients", "select_dti_volumes"),
 }
 
 # ``reload`` retains the old module dictionary, so discard previously cached

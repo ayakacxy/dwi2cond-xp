@@ -14,7 +14,7 @@ from scipy.ndimage import label
 from scipy.spatial import cKDTree
 from scipy.sparse import csr_matrix
 
-from ._numba import set_available_numba_threads
+from dwi2cond_xp.core.runtime import set_available_numba_threads
 
 
 @dataclass(frozen=True)

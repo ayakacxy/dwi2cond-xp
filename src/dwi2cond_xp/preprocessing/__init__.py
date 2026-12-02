@@ -11,14 +11,14 @@ from typing import Final
 
 
 def _exports(module: str, *names: str) -> dict[str, str]:
-    """Map public names to one relative implementation module."""
+    """Map public names to one implementation module path."""
 
     return {name: module for name in names}
 
 
 _LAZY_EXPORTS: Final[dict[str, str]] = {
     **_exports(
-        ".image_ops",
+        "dwi2cond_xp.core.image_ops",
         "apply_positive_mask",
         "binarize_positive",
         "edge_strength",
@@ -39,7 +39,7 @@ _LAZY_EXPORTS: Final[dict[str, str]] = {
         "write_unaligned_b0_mean",
     ),
     **_exports(
-        ".reference",
+        ".workflows.reference",
         "ReferenceArtifact",
         "ReferenceRunError",
         "audit_public_manifest",
@@ -47,7 +47,7 @@ _LAZY_EXPORTS: Final[dict[str, str]] = {
         "summarize_fixture_inputs",
     ),
     **_exports(
-        ".orientation",
+        "dwi2cond_xp.core.orientation",
         "copy_nifti_geometry",
         "fsl_canonical_orientation",
         "fsl_component_basis_transform",
@@ -60,7 +60,7 @@ _LAZY_EXPORTS: Final[dict[str, str]] = {
         "write_fsl_reoriented",
     ),
     **_exports(
-        ".rigid",
+        ".registration.rigid",
         "RigidRegistrationResult",
         "estimate_rigid_transform",
         "normalized_correlation_cost",
@@ -68,7 +68,7 @@ _LAZY_EXPORTS: Final[dict[str, str]] = {
         "rigid_world_matrix",
         "write_aligned_b0_mean",
     ),
-    **_exports(".tensor_ops", "decompose_tensor6"),
+    **_exports("dwi2cond_xp.core.tensor", "decompose_tensor6"),
     **_exports(
         ".brain_mask",
         "BetResult",
@@ -77,13 +77,13 @@ _LAZY_EXPORTS: Final[dict[str, str]] = {
         "write_bet_brain_mask",
     ),
     **_exports(
-        ".resampling",
+        "dwi2cond_xp.core.resampling",
         "output_to_input_voxel_matrix",
         "resample_image",
         "resample_mask",
     ),
     **_exports(
-        ".transforms",
+        "dwi2cond_xp.core.transforms",
         "affine_matrix",
         "compose_transforms",
         "decompose_affine",
@@ -94,19 +94,20 @@ _LAZY_EXPORTS: Final[dict[str, str]] = {
         "world_matrix_to_fsl",
     ),
     **_exports(
-        ".flirt_cost",
+        ".registration.flirt_cost",
+        "FlirtBlockedCorrelationRatio",
         "FlirtWeightedCorrelationRatio",
         "FlirtWeightedMutualInformation",
         "flirt_intensity_cog",
     ),
     **_exports(
-        ".flirt_optimizer",
+        ".registration.flirt_optimizer",
         "FlirtOptimizationResult",
         "flirt_brent_optimize",
         "optimize_flirt_stage",
     ),
     **_exports(
-        ".flirt_pyramid",
+        ".registration.flirt_pyramid",
         "FlirtPyramidLevel",
         "build_flirt_pyramid",
         "flirt_blur",
@@ -114,18 +115,18 @@ _LAZY_EXPORTS: Final[dict[str, str]] = {
         "subsample_by_two",
     ),
     **_exports(
-        ".flirt_registration",
+        ".registration.flirt",
         "FlirtRegistrationResult",
         "register_flirt_affine",
         "register_flirt_nosearch_mutual_information",
     ),
     **_exports(
-        ".t1_registration",
+        ".registration.t1",
         "prepare_charm_t1_inputs",
         "run_t1_registration_nifti",
     ),
     **_exports(
-        ".fieldmap",
+        ".distortion.fieldmap",
         "FieldmapResult",
         "displacement_from_voxel_shift",
         "extrapolate_field_holes",
@@ -138,10 +139,10 @@ _LAZY_EXPORTS: Final[dict[str, str]] = {
         "run_fieldmap_nifti",
         "voxel_shift_from_field",
     ),
-    **_exports(".topup", "TopupRunResult", "run_simnibs46_topup", "run_topup_nifti"),
-    **_exports(".topup_eddy", "run_topup_eddy_nifti"),
+    **_exports(".distortion.topup", "TopupRunResult", "run_simnibs46_topup", "run_topup_nifti"),
+    **_exports(".distortion.topup_eddy", "run_topup_eddy_nifti"),
     **_exports(
-        ".eddy",
+        ".distortion.eddy",
         "EddyB0RegistrationResult",
         "EddyOutlierResult",
         "EddyHyperparameterResult",
@@ -180,7 +181,7 @@ _LAZY_EXPORTS: Final[dict[str, str]] = {
         "transform_eddy_scan_to_model",
     ),
     **_exports(
-        ".nonlinear",
+        ".registration.nonlinear",
         "NonlinearTensorResult",
         "fsl_displacement_gradient",
         "fsl_warp_jacobians",
@@ -189,7 +190,7 @@ _LAZY_EXPORTS: Final[dict[str, str]] = {
         "resample_tensor_ppd_fsl",
     ),
     **_exports(
-        ".fnirt",
+        ".registration.fnirt",
         "FnirtLevel",
         "FnirtLevelImages",
         "FnirtLevelOptimization",
@@ -238,6 +239,11 @@ def __getattr__(name: str) -> object:
     module_name = _LAZY_EXPORTS.get(name)
     if module_name is None:
         raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
-    value = getattr(import_module(module_name, __name__), name)
+    target = (
+        import_module(module_name, __name__)
+        if module_name.startswith(".")
+        else import_module(module_name)
+    )
+    value = getattr(target, name)
     globals()[name] = value
     return value

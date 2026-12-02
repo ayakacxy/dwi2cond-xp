@@ -245,13 +245,13 @@ def main() -> int:
     try:
         unit = _coverage_run(
             "unit",
-            ["-m", "pytest", "-q", "--ignore=tests/test_montage_plot.py"],
+            ["-m", "pytest", "-q", "--ignore=tests/viz/test_montage_plot.py"],
             workspace=workspace,
             base_environment=base_environment,
         )
         montage = _coverage_run(
             "montage",
-            ["-m", "pytest", "-q", "tests/test_montage_plot.py"],
+            ["-m", "pytest", "-q", "tests/viz/test_montage_plot.py"],
             workspace=workspace,
             base_environment=base_environment,
             environment_updates={"NUMBA_DISABLE_JIT": "1"},
