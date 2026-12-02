@@ -27,9 +27,9 @@ def main() -> int:
     with (ROOT / "pyproject.toml").open("rb") as handle:
         version = tomllib.load(handle)["project"]["version"]
     versions = {"pyproject.toml": version, "CITATION.cff": _cff_version()}
-    changelog = (ROOT / "docs" / "CHANGELOG.md").read_text(encoding="utf-8")
+    changelog = (ROOT / "docs" / "en" / "CHANGELOG.md").read_text(encoding="utf-8")
     if f"## [{version}]" not in changelog:
-        raise SystemExit(f"docs/CHANGELOG.md has no section for {version}")
+        raise SystemExit(f"docs/en/CHANGELOG.md has no section for {version}")
     if args.tag is not None and args.tag != f"v{version}":
         versions["tag"] = args.tag.removeprefix("v")
     mismatched = {name: value for name, value in versions.items() if value != version}
