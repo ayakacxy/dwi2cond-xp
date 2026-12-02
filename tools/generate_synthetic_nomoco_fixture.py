@@ -10,7 +10,7 @@ from pathlib import Path
 import nibabel as nib
 import numpy as np
 
-from dwi2cond_xp.tensor_fit import form_design_matrix
+from dwi2cond_xp.dti.fit import form_design_matrix
 
 
 def main() -> int:

@@ -11,7 +11,7 @@ from pathlib import Path
 import nibabel as nib
 import numpy as np
 
-from dwi2cond_xp.registration import matrix_to_tensor6
+from dwi2cond_xp.preprocessing.registration.affine import matrix_to_tensor6
 
 
 def _phantom(shape: tuple[int, int, int]) -> np.ndarray:

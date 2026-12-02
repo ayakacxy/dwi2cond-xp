@@ -8,6 +8,19 @@ Notable changes are listed by release. Detailed test results and timings live in
 
 ## [Unreleased]
 
+## [0.5.0] - 2026-12-02
+
+### Summary
+
+Reorganized and refactored the package, CLI, and test suite into a clean domain-layered architecture for high cohesion and low coupling while keeping all numerical algorithms and outputs unchanged.
+
+### Changed
+
+- Extracted shared low-level primitives (`io`, `runtime`, `tensor`, `transforms`, `orientation`, `image_ops`, `resampling`, `pipeline`) into `dwi2cond_xp.core`, removing cross-layer reverse dependencies.
+- Grouped top-level domain modules into `dwi2cond_xp.dti`, `dwi2cond_xp.simnibs` (merging `simnibs_adapter` and `simnibs_tensor_consumer`), and `dwi2cond_xp.viz`.
+- Reorganized `dwi2cond_xp.preprocessing` into `registration/` (with `backends/cuda/` for optional FNIRT/PPD CUDA kernels and merged `flirt_cost`), `distortion/` (splitting `eddy` cleanly into `eddy_gp`, `eddy_warp`, and `eddy`), and `workflows/`.
+- Split the monolithic CLI into `dwi2cond_xp.cli` command modules (`dti_commands`, `preprocess_commands`) while preserving the `dwi2cond-xp` entrypoint and lazy public exports.
+- Organized the test suite under domain subdirectories (`core/`, `dti/`, `simnibs/`, `viz/`, `preprocessing/`, `release/`).
 - Polished bilingual documentation for clarity and readability.
 
 ## [0.4.0] - 2026-10-14
@@ -69,6 +82,7 @@ Scientific baseline `29f98a4`.
 
 The v0.1.0–v0.3.0 tags were republished on 2026-08-29 to update documentation and metadata, and the v0.3.0 tag was updated on 2026-08-30 following the fourth algorithm review. All audit reports, remediation records, and tagged baselines are retained in the repository.
 
+[0.5.0]: https://github.com/ayakacxy/dwi2cond-xp/releases/tag/v0.5.0
 [0.4.0]: https://github.com/ayakacxy/dwi2cond-xp/releases/tag/v0.4.0
 [0.3.0]: https://github.com/ayakacxy/dwi2cond-xp/releases/tag/v0.3.0
 [0.2.0]: https://github.com/ayakacxy/dwi2cond-xp/releases/tag/v0.2.0

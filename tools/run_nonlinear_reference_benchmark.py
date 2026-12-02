@@ -119,10 +119,10 @@ def _source_files(
         fsl_dir / "src/fnirt/fnirt_costfunctions.cpp",
         fsl_dir / "src/fdt/vecreg.cc",
         fsl_dir / "src/avwutils/fslmaths.cc",
-        root / "src/dwi2cond_xp/preprocessing/fnirt.py",
-        root / "src/dwi2cond_xp/preprocessing/fnirt_topology.py",
-        root / "src/dwi2cond_xp/preprocessing/nonlinear.py",
-        root / "src/dwi2cond_xp/preprocessing/tensor_ops.py",
+        root / "src/dwi2cond_xp/preprocessing/registration/fnirt.py",
+        root / "src/dwi2cond_xp/preprocessing/registration/fnirt_topology.py",
+        root / "src/dwi2cond_xp/preprocessing/registration/nonlinear.py",
+        root / "src/dwi2cond_xp/core/tensor.py",
     )
     missing = [path for path in candidates if not path.is_file()]
     if missing:

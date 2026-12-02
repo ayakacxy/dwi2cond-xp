@@ -10,18 +10,18 @@ from pathlib import Path
 import nibabel as nib
 import numpy as np
 
-from dwi2cond_xp.preprocessing.legacy import (
+from dwi2cond_xp.preprocessing.workflows.legacy import (
     _float32_mean,
     _register_mcflirt_series,
     _resample_series,
 )
-from dwi2cond_xp.preprocessing.flirt_registration import (
+from dwi2cond_xp.preprocessing.registration.flirt import (
     _level_evaluator,
     _search,
     register_flirt_nosearch_mutual_information,
 )
-from dwi2cond_xp.preprocessing.flirt_pyramid import build_flirt_pyramid
-from dwi2cond_xp.preprocessing.rigid import write_aligned_b0_mean
+from dwi2cond_xp.preprocessing.registration.flirt_pyramid import build_flirt_pyramid
+from dwi2cond_xp.preprocessing.registration.rigid import write_aligned_b0_mean
 
 
 def _load(path: Path) -> np.ndarray:
