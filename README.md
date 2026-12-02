@@ -273,11 +273,11 @@ In the full-pipeline CPU vs. CUDA comparison, 61 of 64 numerical outputs were by
 
 Real-data validation uses private WU-Minn HCP data; the repository includes only the two rendered comparison figures above, with no source images or subject derivatives. Data access is governed by the [WU-Minn HCP terms](https://hcp-db.humanconnectome.org/study/hcp-young-adult/document/wu-minn-hcp-consortium-open-access-data-use-terms).
 
-## 🛣️ Roadmap
+## 🎯 Roadmap
 
 Ongoing maintenance prioritizes numerical correctness, cross-platform compatibility, and verified runtime optimizations. See [Project status](docs/en/ROADMAP.md) for current scope and priorities.
 
-## 🗂️ Documentation and community
+## 📂 Documentation and community
 
 - [Documentation index](docs/en/README.md)
 - [Commands](docs/en/USAGE.md) and [input requirements](docs/en/INPUTS.md)
