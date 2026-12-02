@@ -8,7 +8,7 @@
 ![Linux](https://img.shields.io/badge/Linux-FCC624?logo=linux&logoColor=black)
 ![macOS](https://img.shields.io/badge/macOS-000000?logo=apple&logoColor=white)
 ![Windows](https://img.shields.io/badge/Windows-0078D6?logo=windows&logoColor=white)
-[![v0.4.0 coverage: 100%](https://img.shields.io/badge/v0.4.0_coverage-100%25-brightgreen.svg)](#-验证概览)
+[![v0.5.0 coverage: 100%](https://img.shields.io/badge/v0.5.0_coverage-100%25-brightgreen.svg)](#-验证概览)
 [![Python 3.11](https://img.shields.io/badge/python-3.11-3776AB.svg?logo=python&logoColor=white)](pyproject.toml)
 [![SimNIBS 4.6](https://img.shields.io/badge/SimNIBS-4.6.0-6D4AFF.svg)](docs/zh/SIMNIBS_INTEGRATION.md)
 [![License: GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-blue.svg)](LICENSE)
@@ -170,12 +170,12 @@ SimNIBS 上游实现细节可参考官方 [dwi2cond 文档](https://simnibs.gith
 
 ## 🐍 安装
 
-本工具基于 Python 3.11。在已有的 SimNIBS 4.6.0 环境中，可从 [v0.4.0 发布页](https://github.com/ayakacxy/dwi2cond-xp/releases/tag/v0.4.0)下载 wheel，并在不改动原有依赖的前提下安装：
+本工具基于 Python 3.11。在已有的 SimNIBS 4.6.0 环境中，可从 [v0.5.0 发布页](https://github.com/ayakacxy/dwi2cond-xp/releases/tag/v0.5.0)下载 wheel，并在不改动原有依赖的前提下安装：
 
 ```bash
 conda activate simnibs
 python -c "import simnibs; assert simnibs.__version__ == '4.6.0'"
-python -m pip install --no-deps dwi2cond_xp-0.4.0-py3-none-any.whl
+python -m pip install --no-deps dwi2cond_xp-0.5.0-py3-none-any.whl
 dwi2cond-xp --help
 ```
 

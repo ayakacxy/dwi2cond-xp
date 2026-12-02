@@ -8,7 +8,7 @@ Cross-platform, FSL-free DTI-to-conductivity workflows for SimNIBS 4.6.
 ![Linux](https://img.shields.io/badge/Linux-FCC624?logo=linux&logoColor=black)
 ![macOS](https://img.shields.io/badge/macOS-000000?logo=apple&logoColor=white)
 ![Windows](https://img.shields.io/badge/Windows-0078D6?logo=windows&logoColor=white)
-[![v0.4.0 coverage: 100%](https://img.shields.io/badge/v0.4.0_coverage-100%25-brightgreen.svg)](#-validation-at-a-glance)
+[![v0.5.0 coverage: 100%](https://img.shields.io/badge/v0.5.0_coverage-100%25-brightgreen.svg)](#-validation-at-a-glance)
 [![Python 3.11](https://img.shields.io/badge/python-3.11-3776AB.svg?logo=python&logoColor=white)](pyproject.toml)
 [![SimNIBS 4.6](https://img.shields.io/badge/SimNIBS-4.6.0-6D4AFF.svg)](docs/en/SIMNIBS_INTEGRATION.md)
 [![License: GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-blue.svg)](LICENSE)
@@ -170,12 +170,12 @@ Implementation details for SimNIBS's upstream mapping are described in the offic
 
 ## 🐍 Installation
 
-`dwi2cond-xp` targets Python 3.11. To add it to an existing SimNIBS 4.6.0 environment without altering its dependencies, download the wheel from the [v0.4.0 Release page](https://github.com/ayakacxy/dwi2cond-xp/releases/tag/v0.4.0) and run:
+`dwi2cond-xp` targets Python 3.11. To add it to an existing SimNIBS 4.6.0 environment without altering its dependencies, download the wheel from the [v0.5.0 Release page](https://github.com/ayakacxy/dwi2cond-xp/releases/tag/v0.5.0) and run:
 
 ```bash
 conda activate simnibs
 python -c "import simnibs; assert simnibs.__version__ == '4.6.0'"
-python -m pip install --no-deps dwi2cond_xp-0.4.0-py3-none-any.whl
+python -m pip install --no-deps dwi2cond_xp-0.5.0-py3-none-any.whl
 dwi2cond-xp --help
 ```
 
