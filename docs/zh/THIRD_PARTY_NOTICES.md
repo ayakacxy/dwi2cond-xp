@@ -1,8 +1,8 @@
 # 第三方声明
 
-[English](THIRD_PARTY_NOTICES.md) | [简体中文](THIRD_PARTY_NOTICES.zh-CN.md)
+[English](../../THIRD_PARTY_NOTICES.md) | [简体中文](THIRD_PARTY_NOTICES.md)
 
-[文档目录](docs/zh/README.md) · [项目首页](README.zh-CN.md)
+[文档目录](README.md) · [项目首页](../../README.zh-CN.md)
 
 ## SimNIBS
 

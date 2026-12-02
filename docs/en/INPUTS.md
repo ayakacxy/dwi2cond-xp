@@ -83,6 +83,6 @@ FSL-style sampling uses header `pixdim`, whereas world coordinates use the activ
 
 All T1 workflows require `final_tissues.nii.gz` (even with FEM disabled) and write the final T1-grid tensor to `m2m_<subject>/DTI_coregT1_tensor.nii.gz`. The diffusion brain mask covers CHARM tissue labels 1–499.
 
-FEM simulations also require an EEG cap and a head mesh; if the standard subject mesh filename is absent and exactly one mesh exists in the directory, it is passed explicitly to SimNIBS (see [SimNIBS integration](SIMNIBS_INTEGRATION.md)).
+FEM simulations also require an EEG cap and a head mesh; if the standard subject mesh filename is absent and exactly one mesh exists in the directory, it is passed explicitly to SimNIBS (see [SimNIBS integration](USAGE.md)).
 
 For `tensor-to-mesh`, nonzero singular `vn` tensors raise an error by default; `--vn-singular-policy regularize` explicitly repairs their spectrum before standard safety clamping and logs the repaired count. See [Conductivity models](CONDUCTIVITY.md) for equations and policies.

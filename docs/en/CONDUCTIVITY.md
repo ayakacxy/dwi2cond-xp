@@ -85,7 +85,7 @@ All mappings enforce configured eigenvalue, maximum-conductivity, and anisotropy
 - **All-zero `dir`/`mc` tissues**: With intensity calibration enabled, an all-zero anisotropic tissue leaves the global scale undefined and raises an error. Passing `--no-correct-intensity` switches to the uncalibrated safety path.
 - **Eigensystem and basis**: `--eigensystem-mode stable` (default) uses symmetric `eigh`, while `simnibs46-literal` reproduces SimNIBS 4.6's general `eig` ordering and records basis orthogonality in QA. `--basis-mode physical` (default) normalizes each spatial affine column separately and rejects shear, while `simnibs46-literal` retains upstream normalization for comparison.
 
-During FEM and lead-field sessions, these settings are applied through an instance-local adapter without modifying installed SimNIBS modules. See [SimNIBS integration](SIMNIBS_INTEGRATION.md) for output formats.
+During FEM and lead-field sessions, these settings are applied through an instance-local adapter without modifying installed SimNIBS modules. See [SimNIBS integration](USAGE.md) for output formats.
 
 References:
 

@@ -54,7 +54,7 @@ Subsequent FEM composition updates were verified against SimNIBS 4.6 `SESSION._p
 - **v0.3.0 baseline (`ae5a6a7`)**: Passed 666 main tests, 12 montage tests, and synthetic TOPUP/EDDY/FNIRT CLI checks with 100% statement coverage (13,663 / 13,663 statements).
 - **Early HCP WLS study**: Across 881,299 masked voxels (881,194 valid, 105 zeroed), tensor relative L2 against FSL was `4.18e-6`, with max / mean / P99 absolute differences of `2.43e-6` / `4.78e-10` / `2.10e-9` over 5,287,164 valid entries.
 - **2026-08-23 nonlinear study**: Displacement-vector mean / P99 / max differences were `0.0130` / `0.0626` / `0.1828 mm`, tensor relative L2 was `0.00631`, support Dice was `0.99962`, and `V1` mean / P99 angle differences were `0.343°` / `3.104°`. Feeding the identical FSL warp into Python PPD reduced tensor relative L2 to `1.51e-6`, confirming that most of the difference arises from independent warp optimization.
-- **Dated algorithm reviews**: Finding-level records and fixes are preserved in the [v0.2.0 audit](V0.2.0_ALGORITHM_AUDIT_REPORT_2026-08-25.md), [third v0.3.0 review](V0.3.0_THIRD_FRESH_INDEPENDENT_ALGORITHM_REAUDIT_REPORT_2026-08-29.md), and [fourth v0.3.0 review](V0.3.0_FOURTH_FRESH_INDEPENDENT_ALGORITHM_REAUDIT_REPORT_2026-08-30.md).
+- **Dated algorithm reviews**: Finding-level records and fixes are preserved in the [v0.2.0 audit](archive/V0.2.0_ALGORITHM_AUDIT_REPORT_2026-08-25.md), [third v0.3.0 review](archive/V0.3.0_THIRD_FRESH_INDEPENDENT_ALGORITHM_REAUDIT_REPORT_2026-08-29.md), and [fourth v0.3.0 review](archive/V0.3.0_FOURTH_FRESH_INDEPENDENT_ALGORITHM_REAUDIT_REPORT_2026-08-30.md).
 
 ## Scope
 

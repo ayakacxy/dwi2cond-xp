@@ -1,8 +1,8 @@
 # v0.4.0 release notes
 
-[English](../en/RELEASE_NOTES_v0.4.0.md) | [简体中文](../zh/RELEASE_NOTES_v0.4.0.md)
+[English](../../en/archive/RELEASE_NOTES_v0.4.0.md) | [简体中文](../../zh/archive/RELEASE_NOTES_v0.4.0.md)
 
-[Documentation](README.md) · [Project home](../../README.md) · [Changelog](CHANGELOG.md)
+[Documentation](../README.md) · [Project home](../../../README.md) · [Changelog](../CHANGELOG.md)
 
 Release date: 2026-10-14.
 
@@ -39,11 +39,11 @@ Optional CUDA backends perform `float64` Hessian accumulation and batched PPD sa
 
 The `stable` eigensystem was already the default in v0.3.0 and now also applies to SimNIBS FEM and lead-field sessions. Because coordinate handling was corrected, affected tensor and field outputs will change relative to v0.3.0.
 
-`--bvec-mode compat46` omits motion rotation only (storage reorientation still rotates gradients under `--component-mode physical`), and `--jacobian-mode simnibs46-literal` retains physical fold QA. All comparison flags are independent of `strict-fsl`/`robust` validity policies and do not disable GRE/TOPUP/EDDY or publication fixes. See [Inputs](INPUTS.md) for full details.
+`--bvec-mode compat46` omits motion rotation only (storage reorientation still rotates gradients under `--component-mode physical`), and `--jacobian-mode simnibs46-literal` retains physical fold QA. All comparison flags are independent of `strict-fsl`/`robust` validity policies and do not disable GRE/TOPUP/EDDY or publication fixes. See [Inputs](../INPUTS.md) for full details.
 
 ## CPU and optional CUDA usage
 
-Install the wheel in Python 3.11 (SimNIBS workflows require SimNIBS 4.6.0; see [Installation](../../README.md#-installation)).
+Install the wheel in Python 3.11 (SimNIBS workflows require SimNIBS 4.6.0; see [Installation](../../../README.md#-installation)).
 
 To enable both CUDA backends on nonlinear registration:
 
@@ -55,8 +55,8 @@ dwi2cond-xp run-pipeline raw_dwi.nii.gz bvals bvecs m2m_subject workflow_gpu --f
 
 ## End-to-end benchmark summary
 
-On Linux (8-core Xeon Gold 6230, RTX 2080 Ti), a warm-cache HCP single-shell run (`nomoco`, `grad_dev`, nonlinear T1 registration, QA, and `m2m` publication, with FEM off) took **205.452 s on CPU** (peak host RSS **6.498 GiB**) and **163.342 s on CUDA** (peak host RSS **6.723 GiB**, peak GPU allocation **8.834 GiB**). See [Benchmarks](BENCHMARKS.md) for stage breakdowns and comparisons with v0.3.0 and FSL 6.0.4.
+On Linux (8-core Xeon Gold 6230, RTX 2080 Ti), a warm-cache HCP single-shell run (`nomoco`, `grad_dev`, nonlinear T1 registration, QA, and `m2m` publication, with FEM off) took **205.452 s on CPU** (peak host RSS **6.498 GiB**) and **163.342 s on CUDA** (peak host RSS **6.723 GiB**, peak GPU allocation **8.834 GiB**). See [Benchmarks](../BENCHMARKS.md) for stage breakdowns and comparisons with v0.3.0 and FSL 6.0.4.
 
 ## Release validation
 
-Linux testing passed **960 tests** (zero skips, including real FSL 6.0.4 and SimNIBS 4.6.0 probes) with **100% statement coverage** (15,364 / 15,364 statements). In the CPU vs. CUDA comparison, 61 of 64 numerical outputs were byte-identical, with brain-tensor relative L2 difference `1.8693e-9`. See [Validation](VALIDATION.md) for platform checks and numerical reference cases.
+Linux testing passed **960 tests** (zero skips, including real FSL 6.0.4 and SimNIBS 4.6.0 probes) with **100% statement coverage** (15,364 / 15,364 statements). In the CPU vs. CUDA comparison, 61 of 64 numerical outputs were byte-identical, with brain-tensor relative L2 difference `1.8693e-9`. See [Validation](../VALIDATION.md) for platform checks and numerical reference cases.
