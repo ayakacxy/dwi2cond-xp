@@ -10,7 +10,7 @@ Cross-platform, FSL-free DTI-to-conductivity workflows for SimNIBS 4.6.
 ![Windows](https://img.shields.io/badge/Windows-0078D6?logo=data:image/svg%2Bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxNCAxNCIgZmlsbD0id2hpdGUiPjxwYXRoIGQ9Ik0wIDJsNS44LS44djUuNUgwVjJ6bTYuNS0uOUwxNCAwdjYuN0g2LjVWMS4xek0wIDcuM2g1Ljh2NS41TDAgMTJWNy4zem02LjUgMEgxNFYxNGwtNy41LTEuMVY3LjN6Ii8%2BPC9zdmc%2B)
 [![v0.5.0 coverage: 100%](https://img.shields.io/badge/v0.5.0_coverage-100%25-brightgreen.svg)](#-validation-at-a-glance)
 [![Python 3.11](https://img.shields.io/badge/python-3.11-3776AB.svg?logo=python&logoColor=white)](pyproject.toml)
-[![SimNIBS 4.6](https://img.shields.io/badge/SimNIBS-4.6.0-6D4AFF.svg)](docs/en/SIMNIBS_INTEGRATION.md)
+[![SimNIBS 4.6](https://img.shields.io/badge/SimNIBS-4.6.0-6D4AFF.svg)](docs/en/USAGE.md)
 [![License: GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-blue.svg)](LICENSE)
 
 [English](README.md) | [简体中文](README.zh-CN.md) · [Documentation](docs/en/README.md) · [Validation](docs/en/VALIDATION.md) · [Roadmap](docs/en/ROADMAP.md) · [Release notes](docs/en/CHANGELOG.md)
@@ -263,7 +263,7 @@ Both figures were generated from a four-mode validation simulation on private HC
 
 `simulate-leadfield` configures SimNIBS `TDCSLEADFIELD` across all four conductivity modes. Native HDF5 outputs can be exported as a NumPy array of shape `(N_spatial * 3, N_electrode - 1)` alongside a JSON manifest. The first cap electrode serves as the reference, with each remaining electrode providing a 1 A basis.
 
-Interfaces and output formats are covered by automated tests; full-subject lead-field timing benchmarks have not yet been collected. See [SimNIBS integration](docs/en/SIMNIBS_INTEGRATION.md) for format conventions.
+Interfaces and output formats are covered by automated tests; full-subject lead-field timing benchmarks have not yet been collected. See [SimNIBS integration](docs/en/USAGE.md) for format conventions.
 
 ## 🧪 Validation evidence
 
@@ -283,8 +283,8 @@ Ongoing maintenance prioritizes numerical correctness, cross-platform compatibil
 - [Commands](docs/en/USAGE.md) and [input requirements](docs/en/INPUTS.md)
 - [Methods](docs/en/METHODS.md) and [conductivity equations](docs/en/CONDUCTIVITY.md)
 - [Validation](docs/en/VALIDATION.md), [benchmarks](docs/en/BENCHMARKS.md), and [reproducibility](docs/en/REPRODUCIBILITY.md)
-- [Release notes](docs/en/RELEASE_NOTES_v0.4.0.md) and [changelog](docs/en/CHANGELOG.md)
-- [Contributing](docs/en/CONTRIBUTING.md), [support](docs/en/SUPPORT.md), [security](docs/en/SECURITY.md), and [code of conduct](docs/en/CODE_OF_CONDUCT.md)
+- [Release notes](docs/en/archive/RELEASE_NOTES_v0.4.0.md) and [changelog](docs/en/CHANGELOG.md)
+- [Contributing](docs/en/COMMUNITY.md), [support](docs/en/COMMUNITY.md), [security](docs/en/COMMUNITY.md), and [code of conduct](docs/en/COMMUNITY.md)
 - [Third-party notices](THIRD_PARTY_NOTICES.md)
 
 ## 🙏 Citation and license

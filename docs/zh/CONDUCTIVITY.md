@@ -85,7 +85,7 @@ $$
 - **全零 `dir`/`mc` 组织**：开启强度校准时，全零各向异性组织无法拟合全局尺度，程序会报错；指定 `--no-correct-intensity` 可切换至未校准的安全路径。
 - **特征分解与坐标基底**：默认 `--eigensystem-mode stable` 采用对称 `eigh`，`simnibs46-literal` 复现 SimNIBS 4.6 的通用 `eig` 排序并在 QA 中记录基底正交性。默认 `--basis-mode physical` 分别归一化空间仿射各列并拒绝剪切，`simnibs46-literal` 保留上游归一化方式供对照。
 
-在 FEM 与先导场会话中，这些设置通过当前会话实例的适配器注入，不会改动已安装的 SimNIBS 模块。输出格式见[SimNIBS 集成](SIMNIBS_INTEGRATION.md)。
+在 FEM 与先导场会话中，这些设置通过当前会话实例的适配器注入，不会改动已安装的 SimNIBS 模块。输出格式见[SimNIBS 集成](USAGE.md)。
 
 参考文献：
 

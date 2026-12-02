@@ -45,7 +45,7 @@ Corrected gradient and tensor geometry across the pipeline, with CPU and optiona
 - Preserved solver schedules, stopping criteria, and separate raw/final WLS fits.
 - Reorganized bilingual guides and synchronized packaged documentation.
 
-See [v0.4.0 release notes and migration guide](RELEASE_NOTES_v0.4.0.md).
+See [v0.4.0 release notes and migration guide](archive/RELEASE_NOTES_v0.4.0.md).
 
 ## [0.3.0] - 2026-08-30
 
@@ -66,7 +66,7 @@ Finding-level details are preserved in the third and fourth review reports and r
 - Automatic affine and FNIRT nonlinear registration with PPD tensor reorientation.
 - Stage provenance, caching, and numerical reference fixtures.
 
-Scientific baseline `20f4092`; findings from the subsequent [algorithm audit](V0.2.0_ALGORITHM_AUDIT_REPORT_2026-08-25.md) were resolved in v0.3.0.
+Scientific baseline `20f4092`; findings from the subsequent [algorithm audit](archive/V0.2.0_ALGORITHM_AUDIT_REPORT_2026-08-25.md) were resolved in v0.3.0.
 
 ## [0.1.0] - 2026-08-21
 

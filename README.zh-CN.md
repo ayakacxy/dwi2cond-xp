@@ -10,7 +10,7 @@
 ![Windows](https://img.shields.io/badge/Windows-0078D6?logo=data:image/svg%2Bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxNCAxNCIgZmlsbD0id2hpdGUiPjxwYXRoIGQ9Ik0wIDJsNS44LS44djUuNUgwVjJ6bTYuNS0uOUwxNCAwdjYuN0g2LjVWMS4xek0wIDcuM2g1Ljh2NS41TDAgMTJWNy4zem02LjUgMEgxNFYxNGwtNy41LTEuMVY3LjN6Ii8%2BPC9zdmc%2B)
 [![v0.5.0 coverage: 100%](https://img.shields.io/badge/v0.5.0_coverage-100%25-brightgreen.svg)](#-验证概览)
 [![Python 3.11](https://img.shields.io/badge/python-3.11-3776AB.svg?logo=python&logoColor=white)](pyproject.toml)
-[![SimNIBS 4.6](https://img.shields.io/badge/SimNIBS-4.6.0-6D4AFF.svg)](docs/zh/SIMNIBS_INTEGRATION.md)
+[![SimNIBS 4.6](https://img.shields.io/badge/SimNIBS-4.6.0-6D4AFF.svg)](docs/zh/USAGE.md)
 [![License: GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-blue.svg)](LICENSE)
 
 [English](README.md) | [简体中文](README.zh-CN.md) · [文档](docs/zh/README.md) · [验证](docs/zh/VALIDATION.md) · [路线图](docs/zh/ROADMAP.md) · [更新记录](docs/zh/CHANGELOG.md)
@@ -263,7 +263,7 @@ dwi2cond-xp compare-fields \
 
 `simulate-leadfield` 支持在全部四种电导率模式下配置 SimNIBS `TDCSLEADFIELD`。原生 HDF5 结果可导出为 `(N_spatial * 3, N_electrode - 1)` 的 NumPy 矩阵及 JSON 说明文件。电极帽中的第一个电极作为参考，其余每个电极构成一个 1 A 基底。
 
-接口调用与输出格式均已通过自动化测试，全被试、全电极的先导场耗时基准尚未开展。详细约定见[SimNIBS 集成](docs/zh/SIMNIBS_INTEGRATION.md)。
+接口调用与输出格式均已通过自动化测试，全被试、全电极的先导场耗时基准尚未开展。详细约定见[SimNIBS 集成](docs/zh/USAGE.md)。
 
 ## 🧪 验证结果
 
@@ -283,9 +283,9 @@ dwi2cond-xp compare-fields \
 - [命令示例](docs/zh/USAGE.md)与[输入要求](docs/zh/INPUTS.md)
 - [算法说明](docs/zh/METHODS.md)与[电导率公式](docs/zh/CONDUCTIVITY.md)
 - [验证记录](docs/zh/VALIDATION.md)、[性能报告](docs/zh/BENCHMARKS.md)与[复现说明](docs/zh/REPRODUCIBILITY.md)
-- [版本说明](docs/zh/RELEASE_NOTES_v0.4.0.md)与[更新记录](docs/zh/CHANGELOG.md)
-- [贡献指南](docs/zh/CONTRIBUTING.md)、[使用支持](docs/zh/SUPPORT.md)、[安全政策](docs/zh/SECURITY.md)与[社区行为准则](docs/zh/CODE_OF_CONDUCT.md)
-- [第三方说明](THIRD_PARTY_NOTICES.zh-CN.md)
+- [版本说明](docs/zh/archive/RELEASE_NOTES_v0.4.0.md)与[更新记录](docs/zh/CHANGELOG.md)
+- [贡献指南](docs/zh/COMMUNITY.md)、[使用支持](docs/zh/COMMUNITY.md)、[安全政策](docs/zh/COMMUNITY.md)与[社区行为准则](docs/zh/COMMUNITY.md)
+- [第三方说明](docs/zh/THIRD_PARTY_NOTICES.md)
 
 ## 🙏 引用与许可证
 

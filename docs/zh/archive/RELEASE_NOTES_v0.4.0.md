@@ -1,8 +1,8 @@
 # v0.4.0 发布说明
 
-[English](../en/RELEASE_NOTES_v0.4.0.md) | [简体中文](../zh/RELEASE_NOTES_v0.4.0.md)
+[English](../../en/archive/RELEASE_NOTES_v0.4.0.md) | [简体中文](../../zh/archive/RELEASE_NOTES_v0.4.0.md)
 
-[文档目录](README.md) · [项目首页](../../README.zh-CN.md) · [更新记录](CHANGELOG.md)
+[文档目录](../README.md) · [项目首页](../../../README.zh-CN.md) · [更新记录](../CHANGELOG.md)
 
 发布日期：2026-10-14。
 
@@ -39,11 +39,11 @@ v0.4.0 修正了全流程中的梯度与张量坐标处理，并显著提升了�
 
 `stable` 特征系统在 v0.3.0 中已是默认选项，本版起同时应用于 SimNIBS FEM 和先导场会话。由于修正了坐标处理，受影响的张量与电场输出会相对 v0.3.0 发生变化。
 
-`--bvec-mode compat46` 仅跳过运动旋转（在 `--component-mode physical` 下，存储重排仍会旋转梯度）；`--jacobian-mode simnibs46-literal` 仍保留物理折叠 QA。各对照选项与 `strict-fsl`/`robust` 有效性策略相互独立，也不会关闭 GRE/TOPUP/EDDY 或发布回滚修复。详见[输入说明](INPUTS.md)。
+`--bvec-mode compat46` 仅跳过运动旋转（在 `--component-mode physical` 下，存储重排仍会旋转梯度）；`--jacobian-mode simnibs46-literal` 仍保留物理折叠 QA。各对照选项与 `strict-fsl`/`robust` 有效性策略相互独立，也不会关闭 GRE/TOPUP/EDDY 或发布回滚修复。详见[输入说明](../INPUTS.md)。
 
 ## CPU 与可选 CUDA 用法
 
-在 Python 3.11 环境中安装 wheel（SimNIBS 流程要求 4.6.0，见[安装说明](../../README.zh-CN.md#-安装)）。
+在 Python 3.11 环境中安装 wheel（SimNIBS 流程要求 4.6.0，见[安装说明](../../../README.zh-CN.md#-安装)）。
 
 在非线性配准中同时启用两个 CUDA 后端：
 
@@ -55,8 +55,8 @@ dwi2cond-xp run-pipeline raw_dwi.nii.gz bvals bvecs m2m_subject workflow_gpu --f
 
 ## 端到端实测摘要
 
-在 Linux（8 核 Xeon Gold 6230、RTX 2080 Ti）上，热缓存 HCP 单壳层运行（`nomoco`、`grad_dev`、非线性 T1 配准、QA 与 `m2m` 写入，关闭 FEM）耗时为 **CPU 205.452 秒**（主机 RSS 峰值 **6.498 GiB**）、**CUDA 163.342 秒**（主机 RSS 峰值 **6.723 GiB**，GPU 分配峰值 **8.834 GiB**）。分阶段耗时及与 v0.3.0 和 FSL 6.0.4 的对比见[性能报告](BENCHMARKS.md)。
+在 Linux（8 核 Xeon Gold 6230、RTX 2080 Ti）上，热缓存 HCP 单壳层运行（`nomoco`、`grad_dev`、非线性 T1 配准、QA 与 `m2m` 写入，关闭 FEM）耗时为 **CPU 205.452 秒**（主机 RSS 峰值 **6.498 GiB**）、**CUDA 163.342 秒**（主机 RSS 峰值 **6.723 GiB**，GPU 分配峰值 **8.834 GiB**）。分阶段耗时及与 v0.3.0 和 FSL 6.0.4 的对比见[性能报告](../BENCHMARKS.md)。
 
 ## 发布验证
 
-Linux 测试通过 **960 项测试**（无跳过，含真实 FSL 6.0.4 与 SimNIBS 4.6.0 对照），语句覆盖率 **100%**（15,364 / 15,364 条语句）。CPU 与 CUDA 对照中 64 项数值产物有 61 项逐字节一致，脑内张量相对 L2 差为 `1.8693e-9`。跨平台测试与数值对照结果见[验证记录](VALIDATION.md)。
+Linux 测试通过 **960 项测试**（无跳过，含真实 FSL 6.0.4 与 SimNIBS 4.6.0 对照），语句覆盖率 **100%**（15,364 / 15,364 条语句）。CPU 与 CUDA 对照中 64 项数值产物有 61 项逐字节一致，脑内张量相对 L2 差为 `1.8693e-9`。跨平台测试与数值对照结果见[验证记录](../VALIDATION.md)。

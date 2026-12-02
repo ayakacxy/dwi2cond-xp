@@ -54,7 +54,7 @@
 - **v0.3.0 基线（`ae5a6a7`）**：通过 666 项主测试、12 项电极配置测试及合成 TOPUP/EDDY/FNIRT CLI 流程，语句覆盖率 100%（13,663 / 13,663 条语句）。
 - **早期 HCP WLS 验证**：在 881,299 个掩膜体素（881,194 个有效、105 个置零）中，与 FSL 的张量相对 L2 为 `4.18e-6`，5,287,164 个有效分量的最大 / 平均 / P99 绝对差分别为 `2.43e-6` / `4.78e-10` / `2.10e-9`。
 - **2026-08-23 非线性配准研究**：位移向量平均 / P99 / 最大误差分别为 `0.0130` / `0.0626` / `0.1828 mm`，张量相对 L2 为 `0.00631`，支持集 Dice 为 `0.99962`，`V1` 平均 / P99 夹角分别为 `0.343°` / `3.104°`。直接使用相同 FSL 形变场运行 Python PPD 时，张量相对 L2 降至 `1.51e-6`，表明主要差异源于独立优化的形变场。
-- **历史算法审阅报告**：逐项问题与修复记录保留在 [v0.2.0 审计](V0.2.0_ALGORITHM_AUDIT_REPORT_2026-08-25.md)、[v0.3.0 第三轮复核](V0.3.0_THIRD_FRESH_INDEPENDENT_ALGORITHM_REAUDIT_REPORT_2026-08-29.md) 与 [v0.3.0 第四轮复核](V0.3.0_FOURTH_FRESH_INDEPENDENT_ALGORITHM_REAUDIT_REPORT_2026-08-30.md) 中。
+- **历史算法审阅报告**：逐项问题与修复记录保留在 [v0.2.0 审计](archive/V0.2.0_ALGORITHM_AUDIT_REPORT_2026-08-25.md)、[v0.3.0 第三轮复核](archive/V0.3.0_THIRD_FRESH_INDEPENDENT_ALGORITHM_REAUDIT_REPORT_2026-08-29.md) 与 [v0.3.0 第四轮复核](archive/V0.3.0_FOURTH_FRESH_INDEPENDENT_ALGORITHM_REAUDIT_REPORT_2026-08-30.md) 中。
 
 ## 验证范围
 

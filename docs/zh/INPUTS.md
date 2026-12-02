@@ -83,6 +83,6 @@ FSL 风格采样读取头字段 `pixdim`，世界坐标使用有效仿射矩阵�
 
 所有 T1 流程均要求存在 `final_tissues.nii.gz`（即使关闭 FEM），并将最终张量写至 `m2m_<subject>/DTI_coregT1_tensor.nii.gz`。扩散脑掩膜对应 CHARM 标签 1–499。
 
-FEM 仿真还需 EEG 电极帽文件和头模型网格；若缺少默认命名的网格且目录中仅存在一份网格，程序会显式传给 SimNIBS（见[SimNIBS 集成](SIMNIBS_INTEGRATION.md)）。
+FEM 仿真还需 EEG 电极帽文件和头模型网格；若缺少默认命名的网格且目录中仅存在一份网格，程序会显式传给 SimNIBS（见[SimNIBS 集成](USAGE.md)）。
 
 `tensor-to-mesh` 默认对非零奇异 `vn` 张量报错，指定 `--vn-singular-policy regularize` 可在常规安全截断前显式修复其谱并记录修复数量。详见[电导率模型](CONDUCTIVITY.md)。

@@ -1,6 +1,6 @@
 # Third-party notices
 
-[English](THIRD_PARTY_NOTICES.md) | [简体中文](THIRD_PARTY_NOTICES.zh-CN.md)
+[English](THIRD_PARTY_NOTICES.md) | [简体中文](docs/zh/THIRD_PARTY_NOTICES.md)
 
 [Documentation](docs/en/README.md) · [Project home](README.md)
 

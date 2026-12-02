@@ -14,7 +14,7 @@ LINK = re.compile(r"!?\[[^\]]*\]\(([^)]+)\)")
 def _markdown_files() -> list[Path]:
     entries = [
         "README.md", "README.zh-CN.md", "THIRD_PARTY_NOTICES.md",
-        "THIRD_PARTY_NOTICES.zh-CN.md", ".github/pull_request_template.md",
+        ".github/pull_request_template.md",
     ]
     return [ROOT / name for name in entries if (ROOT / name).is_file()] + sorted(
         (ROOT / "docs").rglob("*.md")
@@ -27,9 +27,7 @@ def _language(source: Path) -> str | None:
         "README.md", "THIRD_PARTY_NOTICES.md",
     }:
         return "en"
-    if relative.startswith("docs/zh/") or relative in {
-        "README.zh-CN.md", "THIRD_PARTY_NOTICES.zh-CN.md",
-    }:
+    if relative.startswith("docs/zh/") or relative == "README.zh-CN.md":
         return "zh"
     return None
 
@@ -39,8 +37,8 @@ def _translation(source: Path) -> Path | None:
     pairs = {
         "README.md": "README.zh-CN.md",
         "README.zh-CN.md": "README.md",
-        "THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.zh-CN.md",
-        "THIRD_PARTY_NOTICES.zh-CN.md": "THIRD_PARTY_NOTICES.md",
+        "THIRD_PARTY_NOTICES.md": "docs/zh/THIRD_PARTY_NOTICES.md",
+        "docs/zh/THIRD_PARTY_NOTICES.md": "THIRD_PARTY_NOTICES.md",
     }
     if relative in pairs:
         return ROOT / pairs[relative]

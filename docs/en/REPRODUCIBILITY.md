@@ -70,7 +70,7 @@ $env:NUMBA_CACHE_DIR = "$workDir/cache/numba"
 $env:MPLCONFIGDIR = "$workDir/cache/matplotlib"
 ```
 
-Each release includes a wheel, source archive, CycloneDX SBOM, and `SHA256SUMS`. After downloading, verify checksums, install the wheel in a clean environment, and confirm import and CLI help. See [Release process](RELEASE_PROCESS.md) for publishing steps.
+Each release includes a wheel, source archive, CycloneDX SBOM, and `SHA256SUMS`. After downloading, verify checksums, install the wheel in a clean environment, and confirm import and CLI help. See [Release process](COMMUNITY.md) for publishing steps.
 
 ## CPU and optional CUDA
 
