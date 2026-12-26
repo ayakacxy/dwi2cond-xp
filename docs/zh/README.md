@@ -22,7 +22,7 @@
 
 ## 版本与开发
 
-- [版本说明与迁移](archive/RELEASE_NOTES_v0.4.0.md)
+- [v0.6.0 发布说明与升级指南](RELEASE_NOTES_v0.6.0.md)（历史归档：[v0.4.0](archive/RELEASE_NOTES_v0.4.0.md)）
 - [项目状态](ROADMAP.md)与[更新记录](CHANGELOG.md)
 - [社区、安全与发布指南](COMMUNITY.md)
 - [第三方说明](THIRD_PARTY_NOTICES.md)

@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor, as_completed
+from concurrent.futures import ThreadPoolExecutor
 from collections.abc import Callable
 import json
 from pathlib import Path
@@ -11,6 +11,7 @@ import nibabel as nib
 import numpy as np
 
 from ..core.io import NiftiWriter, save_nifti
+from ..core.runtime import numba_threads
 from threadpoolctl import threadpool_limits
 
 from .gradients import load_gradients, select_dti_volumes, validate_single_shell_volumes
@@ -62,7 +63,7 @@ def _save_derived_maps(
     executor: ThreadPoolExecutor | None = None,
     writer: NiftiWriter | None = None,
 ) -> dict[str, str]:
-    """独立写出已分解的 DTI 派生图，保留各自几何与校准。"""
+    """Write each decomposed DTI derived map independently with its geometry and calibration."""
     name = output_path.name
     base = name[:-7] if name.endswith(".nii.gz") else output_path.stem
     l1_max = float(np.max(outputs["L1"], initial=0.0))
@@ -140,7 +141,7 @@ def select_shell_nifti(
 
 
 def _masked_selected_signals(data_chunk, mask_chunk, selected):
-    """连续选卷用视图替代第二次复制，非连续选取保持原索引。"""
+    """Return a view for contiguous volume selections and index copy otherwise."""
 
     signals = data_chunk[mask_chunk]
     if selected.size and np.all(np.diff(selected) == 1):
@@ -165,7 +166,7 @@ def _fit_z_block(
     data_img = nib.load(data_file, mmap=True)
     mask_img = nib.load(mask_file, mmap=True)
     mask_chunk = _fsl_integer_mask(mask_img.dataobj[:, :, z0:z1])
-    fitted_volume = np.zeros(mask_chunk.shape + (6,), dtype=np.float32)
+    fitted_volume = np.zeros(mask_chunk.shape + (6,), dtype=np.float64)
     s0_volume = np.zeros(mask_chunk.shape, dtype=np.float32)
     sse_volume = np.zeros(mask_chunk.shape, dtype=np.float32)
     valid_volume = np.zeros(mask_chunk.shape, dtype=bool)
@@ -175,7 +176,7 @@ def _fit_z_block(
 
     data_chunk = np.asanyarray(data_img.dataobj[:, :, z0:z1, :], dtype=np.float32)
     signals = _masked_selected_signals(data_chunk, mask_chunk, selected)
-    # 这一步只需要正值是否存在，不需要物化浮点 where 数组及最大值。
+    # Only test whether any positive finite signal exists without materializing float temporaries.
     finite_values = np.isfinite(signals)
     finite = np.all(finite_values, axis=1)
     has_positive = np.any(finite_values & (signals > 0), axis=1)
@@ -198,8 +199,8 @@ def _fit_z_block(
 
     valid_signals = signals[valid]
     valid_grad = None if grad_values is None else grad_values[valid]
-    fitted = np.zeros((masked_count, 6), dtype=np.float32)
-    fitted_valid = np.empty((valid_signals.shape[0], 6), dtype=np.float32)
+    fitted = np.zeros((masked_count, 6), dtype=np.float64)
+    fitted_valid = np.empty((valid_signals.shape[0], 6), dtype=np.float64)
     s0_valid = np.empty(valid_signals.shape[0], dtype=np.float32)
     sse_valid = np.empty(valid_signals.shape[0], dtype=np.float32)
     for start in range(0, valid_signals.shape[0], voxel_batch):
@@ -213,7 +214,7 @@ def _fit_z_block(
             compatibility_mode=compatibility_mode,
             return_metrics=True,
         )
-        fitted_valid[start:stop] = batch_tensor.astype(np.float32)
+        fitted_valid[start:stop] = batch_tensor
         s0_valid[start:stop] = batch_s0.astype(np.float32)
         sse_valid[start:stop] = batch_sse.astype(np.float32)
     fitted[valid] = fitted_valid
@@ -302,7 +303,7 @@ def fit_dti_nifti(
     selected_bvals = bvals[selected]
     selected_bvecs = bvecs[selected]
 
-    output = np.zeros(data_img.shape[:3] + (6,), dtype=np.float32)
+    output = np.zeros(data_img.shape[:3] + (6,), dtype=np.float64)
     s0_output = np.zeros(data_img.shape[:3], dtype=np.float32)
     sse_output = np.zeros(data_img.shape[:3], dtype=np.float32)
     valid_output = np.zeros(data_img.shape[:3], dtype=np.uint8)
@@ -314,74 +315,54 @@ def fit_dti_nifti(
     all_nonpositive_voxels = 0
     nonpositive_measurements = 0
     if workers > 1:
-        blocks = [
-            (z0, min(z0 + z_chunk, data_img.shape[2]))
-            for z0 in range(0, data_img.shape[2], z_chunk)
-        ]
-        with ProcessPoolExecutor(max_workers=workers) as executor:
-            futures = {
-                executor.submit(
-                    _fit_z_block,
-                    str(data_file),
-                    str(mask_file),
-                    None if grad_dev_file is None else str(grad_dev_file),
-                    selected,
-                    selected_bvals,
-                    selected_bvecs,
-                    z0,
-                    z1,
-                    voxel_batch,
-                    compatibility_mode,
-                ): (z0, z1)
-                for z0, z1 in blocks
-            }
-            for future in as_completed(futures):
-                # 已消费的块不再由 future 字典保留结果副本。
-                futures.pop(future)
-                (
-                    z0,
-                    z1,
-                    fitted_volume,
-                    s0_volume,
-                    sse_volume,
-                    valid_volume,
-                    masked_count,
-                    block_nonfinite,
-                    block_all_nonpositive,
-                    block_nonpositive_measurements,
-                ) = future.result()
-                output[:, :, z0:z1, :] = fitted_volume
-                s0_output[:, :, z0:z1] = s0_volume
-                sse_output[:, :, z0:z1] = sse_volume
-                valid_output[:, :, z0:z1] = valid_volume
-                processed += masked_count
-                nonfinite_voxels += block_nonfinite
-                all_nonpositive_voxels += block_all_nonpositive
-                nonpositive_measurements += block_nonpositive_measurements
-                if progress is not None:
-                    progress(processed, total_masked, z1)
+        # Run the parallel register-level Numba WLS kernel in process to avoid
+        # 8-process fork/IPC overhead and duplicated CoW page counts.
+        slab_z = max(z_chunk, 16)
+        with numba_threads(workers):
+            (
+                nonfinite_voxels,
+                all_nonpositive_voxels,
+                nonpositive_measurements,
+            ) = _fit_dti_nifti_serial(
+                data_img,
+                mask_img,
+                grad_img,
+                selected,
+                selected_bvals,
+                selected_bvecs,
+                output,
+                total_masked,
+                slab_z,
+                voxel_batch,
+                progress,
+                valid_output,
+                s0_output,
+                sse_output,
+                compatibility_mode,
+            )
     else:
-        (
-            nonfinite_voxels,
-            all_nonpositive_voxels,
-            nonpositive_measurements,
-        ) = _fit_dti_nifti_serial(
-            data_img,
-            mask_img,
-            grad_img,
-            selected,
-            selected_bvals,
-            selected_bvecs,
-            output,
-            total_masked,
-            z_chunk,
-            voxel_batch,
-            progress,
-            valid_output,
-            s0_output,
-            sse_output,
-            compatibility_mode,
-        )
+        with numba_threads(1):
+            (
+                nonfinite_voxels,
+                all_nonpositive_voxels,
+                nonpositive_measurements,
+            ) = _fit_dti_nifti_serial(
+                data_img,
+                mask_img,
+                grad_img,
+                selected,
+                selected_bvals,
+                selected_bvecs,
+                output,
+                total_masked,
+                z_chunk,
+                voxel_batch,
+                progress,
+                valid_output,
+                s0_output,
+                sse_output,
+                compatibility_mode,
+            )
 
     header = data_img.header.copy()
     header.set_data_dtype(np.float32)
@@ -392,9 +373,11 @@ def fit_dti_nifti(
     derived["S0"] = s0_output
     derived["sse"] = sse_output
     header["cal_min"] = 0.0
-    # 最大值以零为下界，与原 fslmaths 的非正 L1 清零规则等价。
+    # Clamp calibration maximum at zero to match fslmaths zeroing non-positive L1 values.
     header["cal_max"] = float(np.max(derived["L1"], initial=0.0))
-    output_img = nib.Nifti1Image(output, data_img.affine, header=header)
+    output_img = nib.Nifti1Image(
+        output.astype(np.float32, copy=False), data_img.affine, header=header
+    )
     output_img.set_qform(data_img.get_qform(), int(data_img.header["qform_code"]))
     output_img.set_sform(data_img.get_sform(), int(data_img.header["sform_code"]))
     output_path = Path(output_file)
@@ -418,7 +401,7 @@ def fit_dti_nifti(
                 derived, data_img, output_path, workers=1, writer=writer,
             )
         else:
-            # 文件任务共用压缩预算；所有独立文件完成后才写拟合 QA。
+            # Share the compression budget across file writes before emitting the fit QA JSON.
             with ThreadPoolExecutor(max_workers=workers) as executor:
                 tensor_write = executor.submit(writer.save, output_img, output_path)
                 mask_write = executor.submit(writer.save, valid_img, valid_mask_path)
@@ -485,7 +468,7 @@ def _fit_dti_nifti_serial(
         # Arbitrary time indexing is costly for gzip NIfTI; read a z-block then select volumes.
         data_chunk = np.asanyarray(data_img.dataobj[:, :, z0:z1, :], dtype=np.float32)
         signals = _masked_selected_signals(data_chunk, mask_chunk, selected)
-        # 与并行块相同，只保留实际需要的布尔统计。
+        # Match the parallel block by computing only the required boolean statistics.
         finite_values = np.isfinite(signals)
         finite = np.all(finite_values, axis=1)
         has_positive = np.any(finite_values & (signals > 0), axis=1)
@@ -505,8 +488,8 @@ def _fit_dti_nifti_serial(
 
         valid_signals = signals[valid]
         valid_grad = None if grad_values is None else grad_values[valid]
-        fitted_chunk = np.zeros((signals.shape[0], 6), dtype=np.float32)
-        fitted_valid = np.empty((valid_signals.shape[0], 6), dtype=np.float32)
+        fitted_chunk = np.zeros((signals.shape[0], 6), dtype=np.float64)
+        fitted_valid = np.empty((valid_signals.shape[0], 6), dtype=np.float64)
         s0_valid = np.empty(valid_signals.shape[0], dtype=np.float32)
         sse_valid = np.empty(valid_signals.shape[0], dtype=np.float32)
         for start in range(0, valid_signals.shape[0], voxel_batch):
@@ -520,7 +503,7 @@ def _fit_dti_nifti_serial(
                 compatibility_mode=compatibility_mode,
                 return_metrics=True,
             )
-            fitted_valid[start:stop] = batch_tensor.astype(np.float32)
+            fitted_valid[start:stop] = batch_tensor
             s0_valid[start:stop] = batch_s0.astype(np.float32)
             sse_valid[start:stop] = batch_sse.astype(np.float32)
             processed += stop - start

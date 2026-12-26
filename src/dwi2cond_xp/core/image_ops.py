@@ -8,7 +8,7 @@ from typing import Callable
 
 import nibabel as nib
 import numpy as np
-from scipy.ndimage import convolve1d
+from numba import njit, prange
 
 
 ProgressCallback = Callable[[int, int], None]
@@ -193,6 +193,85 @@ def median_filter_box(values: np.ndarray) -> np.ndarray:
     return result[..., 0] if source.ndim == 3 else result
 
 
+def _gaussian_1d_weights_and_inv_denom(
+    length: int, sigma_mm: float, spacing: float
+) -> tuple[np.ndarray, np.ndarray]:
+    radius = int(np.ceil(sigma_mm * 4.0 / spacing))
+    offsets = np.arange(-radius, radius + 1, dtype=np.float64)
+    weights = np.exp(-((offsets * spacing) ** 2) / (2.0 * sigma_mm * sigma_mm))
+    klen = weights.size
+    denom = np.empty(length, dtype=np.float64)
+    for i in range(length):
+        k0 = 0 if i >= radius else radius - i
+        k1 = klen if i + radius < length else radius + length - i
+        denom[i] = np.sum(weights[k0:k1])
+    return weights, 1.0 / denom
+
+
+@njit(cache=True, nogil=True, parallel=True, fastmath=False)
+def _gaussian_pass_x_f32_to_f64(
+    src: np.ndarray, weights: np.ndarray, inv_denom: np.ndarray, dst: np.ndarray
+) -> None:
+    nx, ny, nz = src.shape
+    klen = weights.size
+    radius = klen // 2
+    for x in prange(nx):
+        dinv = inv_denom[x]
+        k0 = 0 if x >= radius else radius - x
+        k1 = klen if x + radius < nx else radius + nx - x
+        for y in range(ny):
+            for z in range(nz):
+                dst[x, y, z] = 0.0
+            for k in range(k0, k1):
+                wk = weights[k]
+                sx = x + k - radius
+                for z in range(nz):
+                    dst[x, y, z] += wk * float(src[sx, y, z])
+            for z in range(nz):
+                dst[x, y, z] *= dinv
+
+
+@njit(cache=True, nogil=True, parallel=True, fastmath=False)
+def _gaussian_pass_y_f64(
+    src: np.ndarray, weights: np.ndarray, inv_denom: np.ndarray, dst: np.ndarray
+) -> None:
+    nx, ny, nz = src.shape
+    klen = weights.size
+    radius = klen // 2
+    for x in prange(nx):
+        for y in range(ny):
+            dinv = inv_denom[y]
+            k0 = 0 if y >= radius else radius - y
+            k1 = klen if y + radius < ny else radius + ny - y
+            for z in range(nz):
+                dst[x, y, z] = 0.0
+            for k in range(k0, k1):
+                wk = weights[k]
+                sy = y + k - radius
+                for z in range(nz):
+                    dst[x, y, z] += wk * src[x, sy, z]
+            for z in range(nz):
+                dst[x, y, z] *= dinv
+
+
+@njit(cache=True, nogil=True, parallel=True, fastmath=False)
+def _gaussian_pass_z_f64_to_f32(
+    src: np.ndarray, weights: np.ndarray, inv_denom: np.ndarray, dst: np.ndarray
+) -> None:
+    nx, ny, nz = src.shape
+    klen = weights.size
+    radius = klen // 2
+    for x in prange(nx):
+        for y in range(ny):
+            for z in range(nz):
+                k0 = 0 if z >= radius else radius - z
+                k1 = klen if z + radius < nz else radius + nz - z
+                acc = 0.0
+                for k in range(k0, k1):
+                    acc += weights[k] * src[x, y, z + k - radius]
+                dst[x, y, z] = np.float32(acc * inv_denom[z])
+
+
 def gaussian_smooth(
     values: np.ndarray,
     sigma_mm: float,
@@ -204,23 +283,29 @@ def gaussian_smooth(
     spacing = np.asarray(voxel_sizes, dtype=np.float64)
     if sigma_mm <= 0 or spacing.shape != (3,) or np.any(spacing <= 0):
         raise ValueError("Gaussian sigma and three voxel sizes must be positive")
-    result = source.copy()
-    for axis in range(3):
-        radius = int(np.ceil(sigma_mm * 4.0 / spacing[axis]))
-        offsets = np.arange(-radius, radius + 1, dtype=np.float64)
-        weights = np.exp(
-            -((offsets * spacing[axis]) ** 2) / (2.0 * sigma_mm * sigma_mm)
-        ).astype(np.float32)
-        numerator = convolve1d(result, weights, axis=axis, mode="constant", cval=0.0)
-        denominator = convolve1d(
-            np.ones(result.shape, dtype=np.float32),
-            weights,
-            axis=axis,
-            mode="constant",
-            cval=0.0,
-        )
-        result = np.divide(numerator, denominator, dtype=np.float32)
-    return result
+    nx, ny, nz = source.shape[:3]
+    wx, inv_dx = _gaussian_1d_weights_and_inv_denom(nx, sigma_mm, spacing[0])
+    wy, inv_dy = _gaussian_1d_weights_and_inv_denom(ny, sigma_mm, spacing[1])
+    wz, inv_dz = _gaussian_1d_weights_and_inv_denom(nz, sigma_mm, spacing[2])
+    buf_a = np.empty((nx, ny, nz), dtype=np.float64)
+    buf_b = np.empty((nx, ny, nz), dtype=np.float64)
+    if source.ndim == 3:
+        out = np.empty((nx, ny, nz), dtype=np.float32)
+        src_3d = np.ascontiguousarray(source)
+        _gaussian_pass_x_f32_to_f64(src_3d, wx, inv_dx, buf_a)
+        _gaussian_pass_y_f64(buf_a, wy, inv_dy, buf_b)
+        _gaussian_pass_z_f64_to_f32(buf_b, wz, inv_dz, out)
+        return out
+    nt = source.shape[3]
+    out = np.empty((nx, ny, nz, nt), dtype=np.float32)
+    out_3d = np.empty((nx, ny, nz), dtype=np.float32)
+    for t in range(nt):
+        src_3d = np.ascontiguousarray(source[..., t])
+        _gaussian_pass_x_f32_to_f64(src_3d, wx, inv_dx, buf_a)
+        _gaussian_pass_y_f64(buf_a, wy, inv_dy, buf_b)
+        _gaussian_pass_z_f64_to_f32(buf_b, wz, inv_dz, out_3d)
+        out[..., t] = out_3d
+    return out
 
 
 def edge_strength(

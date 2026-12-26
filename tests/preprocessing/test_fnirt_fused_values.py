@@ -1,6 +1,7 @@
 import numpy as np
 import pytest
 
+from dwi2cond_xp.preprocessing._spline_separable import separable_expand_displacement
 from dwi2cond_xp.preprocessing.registration import fnirt
 from dwi2cond_xp.preprocessing.distortion.topup import (
     _spline_jte_fsl_order,
@@ -23,8 +24,8 @@ def test_fused_displacement_matches_three_original_scalar_expansions(shape, spac
         expand_spline_coefficients(coefficients[..., component], shape, spacing)
         for component in range(3)
     ], axis=3)
-    actual = fnirt._expand_fnirt_displacement_values(coefficients.astype(np.float64), *basis)
-    np.testing.assert_array_equal(actual, expected)
+    actual = separable_expand_displacement(coefficients.astype(np.float64), *basis)
+    np.testing.assert_allclose(actual, expected, rtol=1e-14, atol=1e-14)
 
 
 @pytest.mark.parametrize("case", ["finite", "nan", "overflow"])

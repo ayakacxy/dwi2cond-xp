@@ -8,6 +8,7 @@ import math
 
 import numpy as np
 
+from dwi2cond_xp.core.runtime import numba_threads
 from .flirt_cost import (
     FlirtBlockedCorrelationRatio,
     FlirtWeightedCorrelationRatio,
@@ -43,16 +44,16 @@ class _Candidate:
 def _base_scale(reference_sampling: np.ndarray, moving_sampling: np.ndarray) -> float:
     """Return FLIRT's automatic coordinate scale from the two voxel grids."""
 
-    reference_sizes = np.linalg.norm(reference_sampling[:3, :3], axis=0).astype(np.float32)
-    moving_sizes = np.linalg.norm(moving_sampling[:3, :3], axis=0).astype(np.float32)
-    maximum = np.float32(max(float(reference_sizes.max()), float(moving_sizes.max())))
-    minimum = np.float32(min(float(reference_sizes.min()), float(moving_sizes.min())))
-    scale = np.float32(1.0)
-    if maximum > np.float32(12.0):
-        scale = np.float32(maximum / np.float32(8.0))
-    if minimum < np.float32(0.75):
+    reference_sizes = np.linalg.norm(reference_sampling[:3, :3], axis=0)
+    moving_sizes = np.linalg.norm(moving_sampling[:3, :3], axis=0)
+    maximum = max(float(reference_sizes.max()), float(moving_sizes.max()))
+    minimum = min(float(reference_sizes.min()), float(moving_sizes.min()))
+    scale = 1.0
+    if maximum > 12.0:
+        scale = maximum / 8.0
+    if minimum < 0.75:
         scale = minimum
-    return float(scale)
+    return scale
 
 
 def _level_evaluator(
@@ -190,7 +191,8 @@ def _parallel_optimize(
         )
 
     if voxel_parallel:
-        results = [optimize(matrix) for matrix in matrices]
+        with numba_threads(workers):
+            results = [optimize(matrix) for matrix in matrices]
     else:
         starts = [decompose_affine(matrix, center) for matrix in matrices]
         tolerances = np.array(
@@ -245,75 +247,52 @@ def _parallel_optimize(
     )
 
 
-def _interpolate_grid(values: np.ndarray, xvalue: float, yvalue: float, zvalue: float) -> np.float32:
+def _interpolate_grid(values: np.ndarray, xvalue: float, yvalue: float, zvalue: float) -> float:
     xindex, yindex, zindex = int(xvalue), int(yvalue), int(zvalue)
-    dx, dy, dz = np.float32(xvalue - xindex), np.float32(yvalue - yindex), np.float32(zvalue - zindex)
+    dx, dy, dz = xvalue - xindex, yvalue - yindex, zvalue - zindex
     xnext = min(xindex + 1, values.shape[0] - 1)
     ynext = min(yindex + 1, values.shape[1] - 1)
     znext = min(zindex + 1, values.shape[2] - 1)
-    first = np.float32(np.float32(values[xnext, yindex, zindex] - values[xindex, yindex, zindex]) * dx + values[xindex, yindex, zindex])
-    second = np.float32(np.float32(values[xnext, yindex, znext] - values[xindex, yindex, znext]) * dx + values[xindex, yindex, znext])
-    third = np.float32(np.float32(values[xnext, ynext, zindex] - values[xindex, ynext, zindex]) * dx + values[xindex, ynext, zindex])
-    fourth = np.float32(np.float32(values[xnext, ynext, znext] - values[xindex, ynext, znext]) * dx + values[xindex, ynext, znext])
-    fifth = np.float32(np.float32(third - first) * dy + first)
-    sixth = np.float32(np.float32(fourth - second) * dy + second)
-    return np.float32(np.float32(sixth - fifth) * dz + fifth)
+    first = (float(values[xnext, yindex, zindex]) - float(values[xindex, yindex, zindex])) * dx + float(values[xindex, yindex, zindex])
+    second = (float(values[xnext, yindex, znext]) - float(values[xindex, yindex, znext])) * dx + float(values[xindex, yindex, znext])
+    third = (float(values[xnext, ynext, zindex]) - float(values[xindex, ynext, zindex])) * dx + float(values[xindex, ynext, zindex])
+    fourth = (float(values[xnext, ynext, znext]) - float(values[xindex, ynext, znext])) * dx + float(values[xindex, ynext, znext])
+    fifth = (third - first) * dy + first
+    sixth = (fourth - second) * dy + second
+    return (sixth - fifth) * dz + fifth
 
 
 def _interpolate_grid_many(values: np.ndarray, coordinates: np.ndarray) -> np.ndarray:
-    """Interpolate a coarse-search coordinate batch at float32 boundaries using the scalar formula."""
+    """Trilinearly interpolate a coarse-search coordinate batch in float64."""
 
-    points = np.asarray(coordinates, dtype=np.float32)
-    indices = points.astype(np.int32)
+    grid = np.asarray(values, dtype=np.float64)
+    points = np.asarray(coordinates, dtype=np.float64)
+    indices = points.astype(np.int64)
     xindex, yindex, zindex = indices[:, 0], indices[:, 1], indices[:, 2]
-    dx = np.asarray(points[:, 0] - xindex, dtype=np.float32)
-    dy = np.asarray(points[:, 1] - yindex, dtype=np.float32)
-    dz = np.asarray(points[:, 2] - zindex, dtype=np.float32)
-    xnext = np.minimum(xindex + 1, values.shape[0] - 1)
-    ynext = np.minimum(yindex + 1, values.shape[1] - 1)
-    znext = np.minimum(zindex + 1, values.shape[2] - 1)
-    first = np.asarray(
-        np.asarray(values[xnext, yindex, zindex] - values[xindex, yindex, zindex], dtype=np.float32)
-        * dx
-        + values[xindex, yindex, zindex],
-        dtype=np.float32,
-    )
-    second = np.asarray(
-        np.asarray(values[xnext, yindex, znext] - values[xindex, yindex, znext], dtype=np.float32)
-        * dx
-        + values[xindex, yindex, znext],
-        dtype=np.float32,
-    )
-    third = np.asarray(
-        np.asarray(values[xnext, ynext, zindex] - values[xindex, ynext, zindex], dtype=np.float32)
-        * dx
-        + values[xindex, ynext, zindex],
-        dtype=np.float32,
-    )
-    fourth = np.asarray(
-        np.asarray(values[xnext, ynext, znext] - values[xindex, ynext, znext], dtype=np.float32)
-        * dx
-        + values[xindex, ynext, znext],
-        dtype=np.float32,
-    )
-    fifth = np.asarray(np.asarray(third - first, dtype=np.float32) * dy + first, dtype=np.float32)
-    sixth = np.asarray(
-        np.asarray(fourth - second, dtype=np.float32) * dy + second,
-        dtype=np.float32,
-    )
-    return np.asarray(
-        np.asarray(sixth - fifth, dtype=np.float32) * dz + fifth,
-        dtype=np.float32,
-    )
+    dx = points[:, 0] - xindex
+    dy = points[:, 1] - yindex
+    dz = points[:, 2] - zindex
+    xnext = np.minimum(xindex + 1, grid.shape[0] - 1)
+    ynext = np.minimum(yindex + 1, grid.shape[1] - 1)
+    znext = np.minimum(zindex + 1, grid.shape[2] - 1)
+    first = (grid[xnext, yindex, zindex] - grid[xindex, yindex, zindex]) * dx + grid[xindex, yindex, zindex]
+    second = (grid[xnext, yindex, znext] - grid[xindex, yindex, znext]) * dx + grid[xindex, yindex, znext]
+    third = (grid[xnext, ynext, zindex] - grid[xindex, ynext, zindex]) * dx + grid[xindex, ynext, zindex]
+    fourth = (grid[xnext, ynext, znext] - grid[xindex, ynext, znext]) * dx + grid[xindex, ynext, znext]
+    fifth = (third - first) * dy + first
+    sixth = (fourth - second) * dy + second
+    return (sixth - fifth) * dz + fifth
 
 
-def _rms_deviation(first: np.ndarray, second: np.ndarray, radius: float) -> float:
+def _rms_deviation(first: np.ndarray, second: np.ndarray, rmax: float = 80.0) -> float:
+    """Compute FSL MISCMATHS::rms_deviation with default sphere radius rmax=80 mm."""
+
     difference = first @ np.linalg.inv(second) - np.eye(4)
     linear = difference[:3, :3]
     translation = difference[:3, 3]
     return math.sqrt(
         float(translation @ translation)
-        + radius * radius / 5.0 * float(np.trace(linear.T @ linear))
+        + rmax * rmax / 5.0 * float(np.trace(linear.T @ linear))
     )
 
 
@@ -324,7 +303,7 @@ def _add_distinct(
     radius: float,
 ) -> None:
     for index, (stored, _) in enumerate(candidates):
-        if _rms_deviation(optimized.matrix, stored.matrix, radius) < radius:
+        if _rms_deviation(optimized.matrix, stored.matrix, rmax=80.0) < radius:
             if optimized.cost < stored.cost:
                 candidates.pop(index)
                 break
@@ -337,20 +316,17 @@ def _add_distinct(
     candidates.insert(position, (optimized, preoptimized))
 
 
-def _fine_cost_threshold(cost_grid: np.ndarray) -> np.float32:
+def _fine_cost_threshold(cost_grid: np.ndarray) -> float:
     """Compute the fine-grid screening threshold using the default schedule's 20% rule."""
 
-    minimum = np.float32(cost_grid.min())
-    maximum = np.float32(cost_grid.max())
+    minimum = float(cost_grid.min())
+    maximum = float(cost_grid.max())
     threshold = min(
-        np.float32(minimum + np.float32(0.2) * np.float32(maximum - minimum)),
-        np.sort(cost_grid.ravel())[int(cost_grid.size * 0.2)],
+        minimum + 0.2 * (maximum - minimum),
+        float(np.sort(cost_grid.ravel())[int(cost_grid.size * 0.2)]),
     )
     if threshold <= minimum:
-        threshold = max(
-            np.float32(minimum * np.float32(1.0001)),
-            np.float32(minimum * np.float32(0.9999)),
-        )
+        threshold = max(minimum * 1.0001, minimum * 0.9999)
     return threshold
 
 
@@ -482,31 +458,39 @@ def _search(
             parameters[3:6] += result.parameters
         coarse_results.append((parameters, result.evaluations))
     evaluations = sum(item[1] for item in coarse_results)
-    translations = np.empty((4, 4, 4, 3), dtype=np.float32)
-    scales = np.empty((4, 4, 4), dtype=np.float32)
+    translations = np.empty((4, 4, 4, 3), dtype=np.float64)
+    scales = np.empty((4, 4, 4), dtype=np.float64)
     for flat_index, (parameters, _) in enumerate(coarse_results):
         xindex, remainder = divmod(flat_index, 16)
         yindex, zindex = divmod(remainder, 4)
         translations[xindex, yindex, zindex] = parameters[3:6]
         scales[xindex, yindex, zindex] = parameters[6]
-    median_scale = np.sort(scales.ravel())[scales.size // 2]
+    median_scale = float(np.sort(scales.ravel())[scales.size // 2])
     scales[:] = median_scale
-    factor = np.float32(3.0 / 10.0)
-    grid_indices = np.indices((11, 11, 11), dtype=np.float32).reshape(3, -1).T
-    coordinates = np.asarray(grid_indices * factor, dtype=np.float32)
+    factor = 3.0 / 10.0
+    grid_indices = np.indices((11, 11, 11), dtype=np.float64).reshape(3, -1).T
+    coordinates = grid_indices * factor
     fine_parameters = np.zeros((coordinates.shape[0], 12), dtype=np.float64)
     fine_parameters[:, :3] = fine[grid_indices.astype(np.int32)]
     for axis in range(3):
         fine_parameters[:, 3 + axis] = _interpolate_grid_many(
             translations[..., axis], coordinates
         )
-    fine_parameters[:, 6:9] = _interpolate_grid_many(scales, coordinates)[:, None]
+    interpolated_scales = _interpolate_grid_many(scales, coordinates)
+    interpolated_scales = np.where(
+        (interpolated_scales < 0.5) | (interpolated_scales > 2.0),
+        1.0,
+        interpolated_scales,
+    )
+    fine_parameters[:, 6:9] = interpolated_scales[:, None]
     if dof <= 6:
         fine_parameters[:, 6:9] = 1.0
+    # Preserve unrefined coarse-interpolated parameters for local-minima seeding (flirt.cc:926-947).
+    initial_fine_parameters = fine_parameters.copy()
     fine_matrices = (
         affine_matrices(fine_parameters[:, :dof], center) @ initial_matrix
     )
-    fine_costs = evaluator.evaluate_many(fine_matrices, workers=workers).astype(np.float32)
+    fine_costs = evaluator.evaluate_many(fine_matrices, workers=workers)
     evaluations += len(fine_matrices)
     cost_grid = fine_costs.reshape(11, 11, 11)
     threshold = _fine_cost_threshold(cost_grid)
@@ -555,7 +539,7 @@ def _search(
         cost_grid.flat[index] = value
         evaluations += count
     minima = _fine_grid_minima(cost_grid)
-    pre_matrices = affine_matrices(fine_parameters[minima, :dof], center)
+    pre_matrices = affine_matrices(initial_fine_parameters[minima, :dof], center)
     optimized, count = _parallel_optimize(
         evaluator,
         initial_matrix,

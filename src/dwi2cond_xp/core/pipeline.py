@@ -121,7 +121,7 @@ def fingerprint_file(path: str | Path) -> dict[str, object]:
 
 
 def _file_signature(stat: os.stat_result) -> tuple[int, ...]:
-    """辅助检测哈希读取期间的修改，不能替代跨阶段的内容校验。"""
+    """Detect concurrent modifications during hashing; does not replace cross-stage validation."""
 
     return (stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
 
@@ -277,7 +277,7 @@ def _artifact_metadata(
         )
         if numerical:
             values = np.asarray(image.dataobj)
-            # 全值检查保持独立，仅用有界布尔块替代整幅临时数组。
+            # Keep full-value validation independent using bounded boolean chunks.
             flat = values.ravel(order="K")
             for start in range(0, flat.size, 1_048_576):
                 if not np.all(np.isfinite(flat[start:start + 1_048_576])):
@@ -304,7 +304,7 @@ def validate_artifacts(
 
     if workers == 1 or len(contracts) < 2:
         return list(map(validate, contracts))
-    # 只并行互相独立的文件读取与 hash；返回顺序及全部检查保持不变。
+    # Parallelize only independent file reads and hashing while preserving return order and checks.
     with ThreadPoolExecutor(max_workers=min(workers, len(contracts))) as executor:
         return list(executor.map(validate, contracts))
 
@@ -429,7 +429,7 @@ class PipelineRunner:
         self._results: dict[str, StageRunResult] = {}
 
     def _input_fingerprints(self, paths: Sequence[Path]) -> list[dict[str, object]]:
-        """每个阶段重新校验内容；并行独立文件，避免时间戳粒度造成错误复用。"""
+        """Revalidate stage content in parallel across independent files to avoid mtime granularity bugs."""
 
         if self.workers == 1 or len(paths) < 2:
             return [fingerprint_file(path) for path in paths]

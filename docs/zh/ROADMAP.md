@@ -13,7 +13,7 @@
 - 在不改变数值方法的前提下推进经实测验证的性能优化。
 - 持续完善安装、输入与输出文档。
 
-CPU 为默认后端，可选 CUDA 用于加速 FNIRT Hessian 装配与 PPD（LM/PCG 仍在 CPU 执行）。当前耗时与内存表现见[性能报告](BENCHMARKS.md)。
+默认后端基于纯 Python + Numba CPU 实现，原生运行于 Linux、macOS 和 Windows。可选 CUDA 后端提供 FNIRT 分块 Hessian、GPU 常驻对角 PCG 与单核融合 PPD 加速，在配备 NVIDIA 显卡的环境中可进一步缩短耗时并保持低显存占用。当前耗时与内存表现见[性能报告](BENCHMARKS.md)。
 
 ## 支持范围
 

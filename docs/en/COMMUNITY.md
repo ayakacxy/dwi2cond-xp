@@ -20,7 +20,7 @@ SimNIBS integration needs version 4.6.0. FSL is an optional local numerical refe
 
 ### Making changes
 
-Keep each pull request focused. Update the English and Chinese guides together, including the full compatibility copies under `docs/`. Public source comments, docstrings, CLI help and error messages use English.
+Keep each pull request focused. Update the English and Chinese guides together. Public source comments, docstrings, CLI help, and error messages use English.
 
 For numerical changes, describe the affected processing stage and compare the same inputs, parameters and solver settings. Include coordinate conventions, tensor differences and the relevant QA results. Performance reports should state hardware, thread count, cache state and timing scope. See [Methods](METHODS.md) and [Benchmarks](BENCHMARKS.md).
 
@@ -36,7 +36,7 @@ python scripts/verify_version.py
 git diff --check
 ```
 
-For code, run Ruff and the relevant tests. Changes to shared numerical kernels also require the complete check in `python scripts/run_coverage.py`. Hardware-specific changes need a run on that hardware; record any checks you could not perform.
+For code changes, run relevant module tests and the standard regression suite (`pytest -m "not slow" -q`); for shared numerical kernels or pre-release checks, run the full `pytest -q` suite (and optionally `python scripts/run_coverage.py` when coverage reports are needed). Hardware-specific changes should be tested on matching hardware with recorded measurements.
 
 In the pull request, explain the problem, the resulting behavior and the checks performed. Add user-visible changes to [the changelog](CHANGELOG.md).
 
@@ -78,51 +78,63 @@ For behavior of SimNIBS or FSL outside this package, contact the relevant upstre
 
 ## Release process
 
-Release artifacts are published on GitHub under an annotated version tag. The title is the version itself, such as `v0.4.0`. The repository does not currently publish to PyPI.
+Release distributions are published through GitHub Releases under annotated version tags whose title is the version itself (for example, `v0.6.0`). Verification, building, and packaging are completed locally before publishing.
 
 ### Prepare
 
-1. Finalize the version's entries in [the changelog](CHANGELOG.md) and synchronize version metadata.
-2. Update both languages and the full legacy-path document copies. Check examples, local links, figures and formulas.
-3. Run checks appropriate to the changes. Numerical changes require the complete release check; documentation-only corrections require unchanged-source verification and package checks.
-4. Build and inspect the distributions:
+1. Finalize the release entries in [the changelog](CHANGELOG.md) and write matching bilingual release notes (for example, `RELEASE_NOTES_v0.6.0.md`).
+2. Synchronize `pyproject.toml`, `CITATION.cff`, and both English and Chinese documentation trees. Check examples, local links, figures, and formulas.
+3. Run local verification and regression checks:
 
 ```bash
 python scripts/verify_version.py
 python scripts/check_markdown_links.py
 python scripts/verify_release.py --repository .
-python -m build --outdir .work/package/dist
-python -m twine check .work/package/dist/*
-check-wheel-contents .work/package/dist/*.whl
-python scripts/build_release_metadata.py --dist .work/package/dist
-python scripts/verify_release.py --dist .work/package/dist
+pytest -m "not slow" -q
 ```
 
-For ordinary code releases, the final commit must pass the Linux, macOS, Windows, package and security checks. The full numerical check is `python scripts/run_coverage.py`. Environment and dependency-audit commands are described in [Reproducibility](REPRODUCIBILITY.md).
+4. Build and inspect the local distributions (wheel, source archive, CycloneDX SBOM, `SHA256SUMS`, and bilingual release notes):
+
+```bash
+python -m build --outdir .work/package/dist
+python -m twine check .work/package/dist/*
+python scripts/build_release_metadata.py --dist .work/package/dist
+python scripts/verify_release.py --dist .work/package/dist
+python scripts/extract_release_notes.py --tag v0.6.0 \
+  --changelog docs/en/CHANGELOG.md \
+  --chinese-changelog docs/zh/CHANGELOG.md \
+  --output .work/package/release-notes-v0.6.0.md
+```
+
+Full test commands and isolated cache settings are described in [Reproducibility](REPRODUCIBILITY.md).
 
 ### Publish
 
-Create the annotated tag from the verified commit. The release workflow builds the wheel and source archive, generates a CycloneDX SBOM and checksums, attests the distributions, and publishes the matching release notes. The changelog must contain a nonempty section for the tag.
+From the verified commit, create an annotated tag, push it, and upload the local distributions with the `gh` CLI or the GitHub web interface:
 
-Use a coherent release body in one language, with a link to the full translation. Keep the release title to the version number. Publishing to another registry requires a separate setup.
+```bash
+git tag -a v0.6.0 -m "dwi2cond-xp v0.6.0"
+git push origin main --follow-tags
+gh release create v0.6.0 \
+  .work/package/dist/*.whl \
+  .work/package/dist/*.tar.gz \
+  .work/package/dist/*.json \
+  .work/package/dist/SHA256SUMS \
+  --title v0.6.0 \
+  --verify-tag \
+  --notes-file .work/package/release-notes-v0.6.0.md
+```
 
 ### Correct a historical tag
 
-Published tags normally remain fixed. An authorized correction starts by recording the old tag object, commit, Release ID and attachment hashes, and preserving a backup ref outside `refs/tags/`.
-
-For a documentation correction, keep computational source, dependencies and tests unchanged. Build packages containing the corrected documentation and verify them before replacing assets. Update only the intended tag using its old object ID with `--force-with-lease`. Retain the original attachments and notes for rollback.
-
-A same-version algorithm replacement needs source review, numerical regressions and full release checks. Its release notes must describe the changed behavior. It is not a documentation correction.
+Published tags normally remain fixed. When an authorized correction is required, record the prior tag object and commit ID and keep a backup ref outside `refs/tags/`. Documentation corrections keep computational source unchanged; rebuild and verify all attachments before updating the tag with `--force-with-lease`.
 
 ### Verify the public release
 
-Download the published wheel, source archive, SBOM and checksum file. Check that:
+Download the published wheel, source archive, SBOM, and checksum file. Check that:
 
 - the tag resolves to the intended commit and the release is public;
 - downloaded SHA-256 values match `SHA256SUMS` and the upload;
-- package source, README and documents match that commit;
-- installation, import, version and CLI help work;
-- available provenance refers to those distribution hashes and the intended workflow;
-- the page title and translated documentation links are correct.
-
-Record the commit, attachment hashes, checks and rollback location in the project ledger. A rebuilt package needs new provenance; an attestation for an older hash does not verify its replacement.
+- package source, README, and documents match that commit;
+- installation in a clean environment, import, version, and CLI help work;
+- the page title and translated documentation links resolve cleanly.

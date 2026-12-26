@@ -5,23 +5,19 @@
 Cross-platform, FSL-free DTI-to-conductivity workflows for SimNIBS 4.6.
 
 [![Release](https://img.shields.io/github/v/release/ayakacxy/dwi2cond-xp?display_name=tag&sort=semver)](https://github.com/ayakacxy/dwi2cond-xp/releases/latest)
-![Linux](https://img.shields.io/badge/Linux-FCC624?logo=linux&logoColor=black)
-![macOS](https://img.shields.io/badge/macOS-000000?logo=apple&logoColor=white)
-![Windows](https://img.shields.io/badge/Windows-0078D6?logo=data:image/svg%2Bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxNCAxNCIgZmlsbD0id2hpdGUiPjxwYXRoIGQ9Ik0wIDJsNS44LS44djUuNUgwVjJ6bTYuNS0uOUwxNCAwdjYuN0g2LjVWMS4xek0wIDcuM2g1Ljh2NS41TDAgMTJWNy4zem02LjUgMEgxNFYxNGwtNy41LTEuMVY3LjN6Ii8%2BPC9zdmc%2B)
-[![v0.5.0 coverage: 100%](https://img.shields.io/badge/v0.5.0_coverage-100%25-brightgreen.svg)](#-validation-at-a-glance)
 [![Python 3.11](https://img.shields.io/badge/python-3.11-3776AB.svg?logo=python&logoColor=white)](pyproject.toml)
 [![SimNIBS 4.6](https://img.shields.io/badge/SimNIBS-4.6.0-6D4AFF.svg)](docs/en/USAGE.md)
 [![License: GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-blue.svg)](LICENSE)
 
-[English](README.md) | [简体中文](README.zh-CN.md) · [Documentation](docs/en/README.md) · [Validation](docs/en/VALIDATION.md) · [Roadmap](docs/en/ROADMAP.md) · [Release notes](docs/en/CHANGELOG.md)
+[English](README.md) | [简体中文](README.zh-CN.md) · [Documentation](docs/en/README.md) · [Benchmarks](docs/en/BENCHMARKS.md) · [Validation](docs/en/VALIDATION.md) · [Release notes](docs/en/RELEASE_NOTES_v0.6.0.md)
 
-🧠 **DTI fitting** · ⚡ **FSL-free runtime** · 🧭 **Tensor reorientation** · ⚡ **Anisotropic FEM** · 🖥️ **CPU / optional CUDA**
+🧠 **DTI fitting** · ⚡ **FSL-free Numba CPU** · 🧭 **Tensor reorientation** · ⚡ **Anisotropic FEM** · 🖥️ **Optional CUDA**
 
 </div>
 
 ## 📚 Contents
 
-- [Validation at a glance](#-validation-at-a-glance)
+- [Performance at a glance](#-performance-at-a-glance)
 - [Scope](#-scope)
 - [Conductivity modes](#-conductivity-modes)
 - [Installation](#-installation)
@@ -36,20 +32,22 @@ Cross-platform, FSL-free DTI-to-conductivity workflows for SimNIBS 4.6.
 
 `dwi2cond-xp` converts single-shell diffusion MRI into anisotropic conductivity tensors for SimNIBS 4.6 and exposes matching FEM and lead-field interfaces. It accepts raw DWI, preprocessed DWI, or pre-fitted diffusion tensors, and runs in Python without requiring FSL.
 
-All workflows run on CPU by default. Optional CUDA backends accelerate nonlinear-registration Hessian assembly and PPD tensor reorientation. Installation and common commands are outlined below; see the [usage guide](docs/en/USAGE.md) for the full CLI reference.
+The default backend is pure Python accelerated with Numba, running natively across Linux, macOS, and Windows with `float32` volume storage and strict IEEE-754 `float64` computation (`fastmath=False`). Optional CUDA acceleration is available for nonlinear FNIRT registration and PPD tensor reorientation on NVIDIA GPUs. Installation and common commands are outlined below; see the [usage guide](docs/en/USAGE.md) for the full CLI reference.
 
-## ⚡ Validation at a glance
+## ⚡ Performance at a glance
 
-End-to-end warm-cache runs on Linux (Intel Xeon Gold 6230, 8 CPU cores, NVIDIA RTX 2080 Ti):
+End-to-end HCP single-shell workflow (`145×174×145×108` DWI with gradient-deviation correction, `nomoco`, nonlinear T1 registration onto `260×311×260` T1, QA, and `m2m` tensor publication; FEM disabled) measured on Linux (Intel Xeon Gold 6230, 8 physical CPU cores, NVIDIA RTX 2080 Ti, warm JIT cache):
 
-| Backend | Wall time | Peak host RSS | Peak GPU allocation |
-| --- | ---: | ---: | ---: |
-| CPU | **205.45 s** | **6.50 GiB** | — |
-| CUDA | **163.34 s** | **6.72 GiB** | **8.83 GiB** |
+| Version / Backend | Elapsed time | Speedup vs v0.4.0 / v0.5.0 | Speedup vs FSL | Peak host RSS | Peak GPU memory |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **v0.6.0 CPU** | **120.42 s** | **1.71×** (-41.4%) | **10.71×** | **5.78 GiB** | — |
+| **v0.6.0 CUDA** | **117.27 s** | **1.39×** (-28.2%) | **11.00×** | **6.01 GiB** | **0.96 GiB** (-89.2%) |
+| v0.4.0 / v0.5.0 CPU | 205.45 s | 1.00× | 6.28× | 6.50 GiB | — |
+| v0.4.0 / v0.5.0 CUDA | 163.34 s | 1.00× | 7.90× | 6.72 GiB | 8.83 GiB |
+| v0.3.0 CPU | 564.41 s | — | 2.29× | 25.47 GiB | — |
+| SimNIBS 4.6 / FSL 6.0.4 | 1290.07 s | — | 1.00× | 3.79 GiB | — |
 
-These single-run timings used an HCP single-shell dataset with gradient-deviation correction, `nomoco` preprocessing, nonlinear T1 registration, QA, and `m2m` publication (FEM disabled). Full experimental conditions, stage breakdowns, and comparisons against FSL 6.0.4 and v0.3.0 are reported in [Benchmarks](docs/en/BENCHMARKS.md).
-
-Release testing passed **960 tests** (zero skips) with **100% statement coverage** across 15,364 statements, alongside cross-platform CI on Linux, macOS, and Windows. See [Validation](docs/en/VALIDATION.md) for details.
+In `v0.6.0`, the default CPU workflow runs 43 s faster than `v0.4.0`/`v0.5.0` CUDA while reducing host memory to a single-process footprint (`5.78 GiB`), and the optional CUDA backend lowers peak VRAM by 89.2% (`8.83 → 0.96 GiB`) while running FNIRT Hessian assembly, diagonal PCG, and fused PPD directly on the GPU. Full stage breakdowns, operator benchmarks, and FSL numerical comparisons are in [Benchmarks](docs/en/BENCHMARKS.md) and the [v0.6.0 release notes](docs/en/RELEASE_NOTES_v0.6.0.md).
 
 ## 🧭 Scope
 
@@ -170,12 +168,12 @@ Implementation details for SimNIBS's upstream mapping are described in the offic
 
 ## 🐍 Installation
 
-`dwi2cond-xp` targets Python 3.11. To add it to an existing SimNIBS 4.6.0 environment without altering its dependencies, download the wheel from the [v0.5.0 Release page](https://github.com/ayakacxy/dwi2cond-xp/releases/tag/v0.5.0) and run:
+`dwi2cond-xp` targets Python 3.11. To add it to an existing SimNIBS 4.6.0 environment without altering its dependencies, download the wheel from the [v0.6.0 Release page](https://github.com/ayakacxy/dwi2cond-xp/releases/tag/v0.6.0) and run:
 
 ```bash
 conda activate simnibs
 python -c "import simnibs; assert simnibs.__version__ == '4.6.0'"
-python -m pip install --no-deps dwi2cond_xp-0.5.0-py3-none-any.whl
+python -m pip install --no-deps dwi2cond_xp-0.6.0-py3-none-any.whl
 dwi2cond-xp --help
 ```
 
@@ -269,7 +267,7 @@ Interfaces and output formats are covered by automated tests; full-subject lead-
 
 Automated tests cover image orientation, gradient handling, two-pass WLS fitting, GRE/TOPUP/EDDY preprocessing, affine and FNIRT registration, PPD reorientation, conductivity mapping, and SimNIBS integration, including synthetic comparisons against FSL 6.0.4 and SimNIBS 4.6.0.
 
-In the full-pipeline CPU vs. CUDA comparison, 61 of 64 numerical outputs were byte-identical, with brain-tensor relative L2 difference `1.8693e-9` and P99 principal-eigenvector (`V1`) axial angle difference `1.2074e-6` degrees across non-degenerate anisotropic voxels. Full metrics and test conditions are documented in [Validation](docs/en/VALIDATION.md).
+In `v0.6.0`, the regression suite passes **920 tests** (`46` optional external-tool probes skipped when FSL/SimNIBS are absent), and core operators match analytical or reference `float64` implementations to `~1e-15`. On the HCP 108-volume end-to-end run against FSL 6.0.4, the raw brain mask reaches Dice `0.9962`, `FA2T1.mat` improves to `1.065e-3` linear max difference (`0.149 mm` translation), and the final T1-space tensor achieves `6.975e-6` P99 difference (CPU vs. CUDA raw outputs are identical at `0.0`, final `valid_mask` Dice `0.999997`, warp median difference `0.0049 mm`). Full metrics and test conditions are documented in [Validation](docs/en/VALIDATION.md).
 
 Real-data validation uses private WU-Minn HCP data; the repository includes only the two rendered comparison figures above, with no source images or subject derivatives. Data access is governed by the [WU-Minn HCP terms](https://hcp-db.humanconnectome.org/study/hcp-young-adult/document/wu-minn-hcp-consortium-open-access-data-use-terms).
 
@@ -283,7 +281,7 @@ Ongoing maintenance prioritizes numerical correctness, cross-platform compatibil
 - [Commands](docs/en/USAGE.md) and [input requirements](docs/en/INPUTS.md)
 - [Methods](docs/en/METHODS.md) and [conductivity equations](docs/en/CONDUCTIVITY.md)
 - [Validation](docs/en/VALIDATION.md), [benchmarks](docs/en/BENCHMARKS.md), and [reproducibility](docs/en/REPRODUCIBILITY.md)
-- [Release notes](docs/en/archive/RELEASE_NOTES_v0.4.0.md) and [changelog](docs/en/CHANGELOG.md)
+- [v0.6.0 release notes](docs/en/RELEASE_NOTES_v0.6.0.md) and [changelog](docs/en/CHANGELOG.md)
 - [Contributing](docs/en/COMMUNITY.md), [support](docs/en/COMMUNITY.md), [security](docs/en/COMMUNITY.md), and [code of conduct](docs/en/COMMUNITY.md)
 - [Third-party notices](THIRD_PARTY_NOTICES.md)
 

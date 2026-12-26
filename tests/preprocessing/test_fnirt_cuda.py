@@ -1,4 +1,4 @@
-"""无 GPU 的三个关键后端边界检查。"""
+"""Key backend boundary checks without requiring a GPU."""
 
 from __future__ import annotations
 
@@ -16,7 +16,7 @@ CUDA_MODULE = "dwi2cond_xp.preprocessing.registration.backends.cuda.fnirt"
 
 
 def test_cpu_default_never_imports_cuda(monkeypatch):
-    """CPU 默认请求不导入可选模块，且保留单线程后端标记。"""
+    """Default CPU mode does not import CUDA and preserves the single-thread marker."""
 
     captured = []
     original_import = builtins.__import__
@@ -40,13 +40,13 @@ def test_cpu_default_never_imports_cuda(monkeypatch):
 
 
 def test_cuda_is_lazy_and_instances_are_per_run(monkeypatch):
-    """不同运行不共享实例，同一运行的重复 Hessian 复用实例。"""
+    """Distinct runs isolate backend instances while repeated Hessians reuse one."""
 
     instances = []
     captured = []
 
     class FakeBackend:
-        """用计数器检查构造与调用，不访问 CUDA。"""
+        """Count constructions and invocations without touching CUDA."""
 
         def __init__(self):
             instances.append(self)
@@ -82,7 +82,7 @@ def test_cuda_is_lazy_and_instances_are_per_run(monkeypatch):
 
 
 def test_cuda_invalid_inputs_and_runtime_errors_are_explicit(monkeypatch):
-    """检查宿主验证与 CUDA 不可用、显存分配失败，禁止回退 CPU。"""
+    """Verify host validation, unavailable CUDA, and OOM errors never fall back to CPU."""
 
     from dwi2cond_xp.preprocessing.registration.backends.cuda import fnirt as fnirt_cuda
 
@@ -90,16 +90,6 @@ def test_cuda_invalid_inputs_and_runtime_errors_are_explicit(monkeypatch):
     monkeypatch.setattr(
         fnirt_cuda.cuda, "is_available",
         lambda: availability_calls.append(True) or False,
-    )
-    monkeypatch.setattr(
-        fnirt_module, "_spline_axis_support",
-        lambda *args: (np.ones((1, 1)), np.zeros((1, 2))),
-    )
-    monkeypatch.setattr(
-        fnirt_module, "_spline_support_output_pattern",
-        lambda *args: (
-            np.array([0, 1]), np.array([0]), np.array([0]), (1, 1)
-        ),
     )
     backend = fnirt_cuda.CudaHessianBackend()
     assert not availability_calls

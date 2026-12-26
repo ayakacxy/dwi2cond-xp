@@ -182,7 +182,7 @@ def test_reorientation_can_fuse_float_conversion_and_nonnegative_threshold(tmp_p
 
 @pytest.mark.parametrize("alias", ["same_path", "hardlink"])
 def test_reorientation_can_overwrite_its_uncompressed_memmap(tmp_path, alias):
-    """同文件覆盖必须先脱离 memmap，避免截断输入导致 SIGBUS。"""
+    """Same-file overwrite must detach memmaps first to avoid SIGBUS on truncation."""
 
     values = np.arange(64 * 8 * 8 * 3, dtype=np.float32).reshape(64, 8, 8, 3)
     affine = _permuted_affine(positive=True)
@@ -196,7 +196,7 @@ def test_reorientation_can_overwrite_its_uncompressed_memmap(tmp_path, alias):
     environment["PYTHONPATH"] = os.pathsep.join(
         filter(None, (package_root, environment.get("PYTHONPATH")))
     )
-    # 隔离进程使此类回归以退出码失败，而不终止整个 pytest 进程。
+    # Run in an isolated subprocess so regressions fail with an exit code instead of crashing pytest.
     result = subprocess.run(
         [sys.executable, "-c", (
             "import sys; from dwi2cond_xp.core.orientation "
@@ -211,7 +211,7 @@ def test_reorientation_can_overwrite_its_uncompressed_memmap(tmp_path, alias):
 
 
 def test_in_place_hardlink_reorientation_has_no_live_mapping_at_write(tmp_path, monkeypatch):
-    """模拟 Windows 写锁：原地硬链接写出时不能留有输入文件映射。"""
+    """Simulate Windows write locks: hard-link overwrites must not retain input memmaps."""
     values = np.arange(4 * 5 * 6, dtype=np.float32).reshape(4, 5, 6)
     affine = _permuted_affine(positive=True)
     source, output = tmp_path / "source.nii", tmp_path / "alias.nii"
@@ -294,22 +294,34 @@ def test_tensor_decomposition_outputs_fsl_maps_and_respects_mask():
 
 @pytest.mark.parametrize("workers", [1, 2])
 def test_tensor6_bounded_eigh_matches_lapack(workers):
-    """跨分块边界的分解及仅保留主方向均与原矩阵分解完全一致。"""
-    from dwi2cond_xp.core.tensor import _eigh_tensor6_batched
-    from dwi2cond_xp.preprocessing.registration.affine import tensor6_to_matrix
+    """Chunked decomposition and primary-vector-only mode match the reference eigendecomposition."""
+    from dwi2cond_xp.core.tensor import _eigh_tensor6_batched, tensor6_to_matrix
 
     values = np.random.default_rng(42).normal(size=(262_147, 6)).astype(np.float32)
     values[:3] = [[0, 0, 0, 0, 0, 0], [1, 0, 0, 1, 0, 1],
                   [1e-20, 0, 0, -1e-20, 0, 2e-20]]
-    expected_values, expected_vectors = np.linalg.eigh(tensor6_to_matrix(values.astype(np.float64)))
+    matrices = tensor6_to_matrix(values.astype(np.float64))
+    expected_values, _ = np.linalg.eigh(matrices)
+    mat_norm = np.maximum(np.linalg.norm(matrices, axis=(1, 2)), 1e-30)
     for principal_only in (False, True):
         actual_values, actual_vectors = _eigh_tensor6_batched(
             values, workers, principal_only=principal_only,
         )
-        np.testing.assert_array_equal(actual_values, expected_values)
-        np.testing.assert_array_equal(
-            actual_vectors, expected_vectors[:, :, -1] if principal_only else expected_vectors,
-        )
+        np.testing.assert_allclose(actual_values, expected_values, rtol=1e-13, atol=1e-14)
+        if principal_only:
+            residual = np.einsum("nij,nj->ni", matrices, actual_vectors) - (
+                actual_values[:, -1:] * actual_vectors
+            )
+            assert np.max(np.linalg.norm(residual, axis=1) / mat_norm) < 1e-13
+            assert np.max(np.abs(np.linalg.norm(actual_vectors, axis=1) - 1.0)) < 1e-13
+        else:
+            residual = np.einsum("nij,njk->nik", matrices, actual_vectors) - (
+                actual_vectors * actual_values[:, None, :]
+            )
+            assert np.max(np.linalg.norm(residual, axis=(1, 2)) / mat_norm) < 1e-13
+            eye = np.broadcast_to(np.eye(3), (values.shape[0], 3, 3))
+            ortho = np.einsum("nji,njk->nik", actual_vectors, actual_vectors) - eye
+            assert np.max(np.abs(ortho)) < 1e-13
 
 
 def test_tensor_decomposition_validation_errors():
@@ -589,7 +601,7 @@ def test_real_fsl_tensor_decomposition_ab(tmp_path):
 
 
 def test_raw_canonical_stream_preserves_header_extensions_and_data(tmp_path):
-    """核对流式路径的字节序、扩展、偏移、gzip 多成员及非有限值。"""
+    """Verify endianness, extensions, offsets, multi-member gzip, and non-finite handling on streaming reads."""
     import gzip
     for index, endian in enumerate(('<', '>')):
         values = np.arange(3*4*5*2, dtype=np.float32).reshape(3, 4, 5, 2)
@@ -611,7 +623,7 @@ def test_raw_canonical_stream_preserves_header_extensions_and_data(tmp_path):
 
 
 def test_raw_canonical_stream_ineligible_and_truncated_input(tmp_path):
-    """缩放/重排走原路径；截断流不得替换已有的有效结果。"""
+    """Scaled/reordered reads use the standard path; truncated streams must not replace valid outputs."""
     values = np.arange(120, dtype=np.int16).reshape(3, 4, 5, 2)
     affine = np.diag([-1., 2., 3., 1.])
     source = tmp_path / 'scaled.nii.gz'

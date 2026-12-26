@@ -178,7 +178,7 @@ dwi2cond-xp compare-fields \
 dwi2cond-xp run-pipeline raw_dwi.nii.gz bvals bvecs m2m_subject workflow_gpu --fnirt-device cuda --ppd-device cuda --workers 8
 ```
 
-`--fnirt-device cuda` 需要 Numba CUDA，`--ppd-device cuda` 还需要 CuPy。这两个参数同样适用于 `register-t1-nonlinear` 和 `run-prefit-pipeline`（LM/PCG 求解与文件读写仍在 CPU 执行）。依赖配置见[复现说明](REPRODUCIBILITY.md)。
+`--fnirt-device cuda`（可分离样条 Hessian 装配与 GPU 常驻对角 PCG）和 `--ppd-device cuda`（单核融合 PPD）均需要 Numba CUDA 与 CuPy；NIfTI 文件写出仍在 CPU 完成。这两个参数同样适用于 `register-t1-nonlinear` 和 `run-prefit-pipeline`。依赖配置见[复现说明](REPRODUCIBILITY.md)。
 
 ## SimNIBS 4.6 集成
 

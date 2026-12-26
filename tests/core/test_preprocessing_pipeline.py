@@ -178,7 +178,7 @@ def test_pipeline_rechecks_producer_content_before_consumer(tmp_path: Path) -> N
         )
     )
     previous = producer_file.stat()
-    # 保持 inode、大小和 mtime，仍须通过 ctime 检出同一次流程中的内容改写。
+    # Even with identical inode, size, and mtime, ctime must detect mid-run overwrites.
     producer_file.write_text("BBBB", encoding="utf-8")
     os.utime(producer_file, ns=(previous.st_atime_ns, previous.st_mtime_ns))
 

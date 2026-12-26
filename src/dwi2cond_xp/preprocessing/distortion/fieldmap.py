@@ -13,7 +13,7 @@ from numba import njit, prange
 import numpy as np
 from scipy.ndimage import binary_dilation, binary_erosion, convolve1d, label
 
-from dwi2cond_xp.core.runtime import set_available_numba_threads
+from dwi2cond_xp.core.runtime import numba_threads
 from ..brain_mask import bet_brain_mask
 from ..registration.flirt import FlirtRegistrationResult, register_flirt_affine
 from dwi2cond_xp.core.image_ops import masked_percentile, median_filter_box
@@ -105,7 +105,7 @@ def displacement_from_voxel_shift(
     affine: np.ndarray,
     phase_encoding_direction: str,
 ) -> np.ndarray:
-    """把 FSL 内部的有符号体素位移转换到 NIfTI 世界毫米坐标。"""
+    """Convert signed FSL internal voxel shifts into NIfTI world millimetres."""
 
     shift = np.asarray(voxel_shift, dtype=np.float32)
     matrix = np.asarray(affine, dtype=np.float64)
@@ -121,7 +121,7 @@ def displacement_from_voxel_shift(
 
 
 def _radiological_flip_required(affine: np.ndarray | None) -> bool:
-    """判断 NIfTI 存储数组是否需要反射 x 轴才能进入 FSL 内部坐标。"""
+    """Return whether a NIfTI array must flip its x axis to enter FSL internal coordinates."""
 
     if affine is None:
         return False
@@ -160,6 +160,84 @@ def fill_head_mask(mask: np.ndarray) -> np.ndarray:
     return filled.astype(np.uint8)
 
 
+@njit(cache=True, nogil=True, parallel=True, fastmath=False)
+def _extrapolate_holes_kernel(
+    values: np.ndarray,
+    valid_source: np.ndarray,
+    hole_coords: np.ndarray,
+    maximum_radius: int,
+    default_value: float,
+) -> np.ndarray:
+    """Fill each hole voxel from the nearest nonempty box in parallel."""
+
+    nx, ny, nz = values.shape
+    out = values.copy()
+    for idx in prange(hole_coords.shape[0]):
+        xi = hole_coords[idx, 0]
+        yi = hole_coords[idx, 1]
+        zi = hole_coords[idx, 2]
+        found = False
+        for radius in range(1, maximum_radius):
+            x0 = max(0, xi - radius)
+            x1 = min(nx, xi + radius + 1)
+            y0 = max(0, yi - radius)
+            y1 = min(ny, yi + radius + 1)
+            z0 = max(0, zi - radius)
+            z1 = min(nz, zi + radius + 1)
+            total = 0.0
+            count = 0
+            for x in range(x0, x1):
+                for y in range(y0, y1):
+                    for z in range(z0, z1):
+                        if valid_source[x, y, z]:
+                            total += float(values[x, y, z])
+                            count += 1
+            if count > 0:
+                out[xi, yi, zi] = np.float32(total / count)
+                found = True
+                break
+        if not found:
+            out[xi, yi, zi] = np.float32(default_value)
+    return out
+
+
+@njit(cache=True, nogil=True, parallel=True, fastmath=False)
+def _rigidextend_y_kernel(shift_y: np.ndarray, mask_y: np.ndarray) -> None:
+    """Linearly interpolate and extend shift values along PE axis in-place."""
+
+    nx, ny, nz = shift_y.shape
+    for x in prange(nx):
+        for z in range(nz):
+            y = 0
+            while y < ny:
+                if mask_y[x, y, z] == 0:
+                    stop = y + 1
+                    while stop < ny and mask_y[x, stop, z] == 0:
+                        stop += 1
+                    first = y
+                    start_val = float(shift_y[x, first - 1, z]) if first > 0 else 0.0
+                    if stop < ny:
+                        end_val = float(shift_y[x, stop, z])
+                        last = stop
+                    else:
+                        end_val = start_val
+                        last = ny - 1
+                    if first == 0:
+                        start_val = end_val
+                    width = last - first
+                    if width == 0:
+                        shift_y[x, first, z] = np.float32(start_val)
+                    else:
+                        diff = end_val - start_val
+                        inv_w = 1.0 / width
+                        for pos in range(first, last + 1):
+                            shift_y[x, pos, z] = np.float32(
+                                diff * ((pos - first) * inv_w) + start_val
+                            )
+                    y = last
+                y += 1
+
+
 def extrapolate_field_holes(
     field: np.ndarray, original_mask: np.ndarray, filled_mask: np.ndarray
 ) -> np.ndarray:
@@ -173,39 +251,27 @@ def extrapolate_field_holes(
     holes = enlarged & ~original
     if not np.any(holes):
         return values.copy()
-    extrapolated = values.copy()
     maximum_radius = min(size - 1 for size in values.shape)
     ordered = np.sort(values.reshape(-1))
-    default = np.float32(ordered[int(np.floor(ordered.size * 0.5))])
-    for xindex, yindex, zindex in np.argwhere(holes):
-        found = False
-        for radius in range(1, maximum_radius):
-            x0, x1 = max(0, xindex - radius), min(values.shape[0], xindex + radius + 1)
-            y0, y1 = max(0, yindex - radius), min(values.shape[1], yindex + radius + 1)
-            z0, z1 = max(0, zindex - radius), min(values.shape[2], zindex + radius + 1)
-            valid = original[x0:x1, y0:y1, z0:z1] & ~holes[x0:x1, y0:y1, z0:z1]
-            if np.any(valid):
-                extrapolated[xindex, yindex, zindex] = np.mean(
-                    values[x0:x1, y0:y1, z0:z1][valid], dtype=np.float32
-                )
-                found = True
-                break
-        if not found:
-            extrapolated[xindex, yindex, zindex] = default
-    kernel = np.asarray([0.2, 0.6, 0.2], dtype=np.float32)
-    smoothed = extrapolated.copy()
-    normalization = (original | holes).astype(np.float32)
+    default = float(ordered[int(np.floor(ordered.size * 0.5))])
+    hole_coords = np.ascontiguousarray(np.argwhere(holes), dtype=np.int64)
+    extrapolated = _extrapolate_holes_kernel(
+        np.ascontiguousarray(values),
+        np.ascontiguousarray(original & ~holes),
+        hole_coords,
+        maximum_radius,
+        default,
+    )
+    kernel = np.asarray([0.2, 0.6, 0.2], dtype=np.float64)
+    smoothed = extrapolated.astype(np.float64)
+    normalization = (original | holes).astype(np.float64)
     for axis in range(3):
         smoothed = convolve1d(smoothed, kernel, axis=axis, mode="constant", cval=0.0)
         normalization = convolve1d(
             normalization, kernel, axis=axis, mode="constant", cval=0.0
         )
-    smoothed = np.divide(
-        smoothed,
-        normalization + np.float32(0.0001),
-        dtype=np.float32,
-    )
-    extrapolated[holes] = smoothed[holes]
+    smoothed = smoothed / (normalization + 0.0001)
+    extrapolated[holes] = smoothed[holes].astype(np.float32)
     return extrapolated
 
 
@@ -246,7 +312,7 @@ def regularize_voxel_shift(
     *,
     affine: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """在 FSL 内部坐标中填补场图空洞并延拓；未指定 affine 时输入须已是内部排列。"""
+    """Fill fieldmap holes and extrapolate in FSL coordinates; input must be internal if affine is omitted."""
 
     shift = np.asarray(voxel_shift, dtype=np.float32)
     original = (np.asarray(mask) > 0).astype(np.uint8)
@@ -266,39 +332,8 @@ def regularize_voxel_shift(
         shift_y = shift_y[:, ::-1, :]
         mask_y = mask_y[:, ::-1, :]
     shift_y = np.ascontiguousarray(shift_y)
-    for xindex in range(shift_y.shape[0]):
-        for zindex in range(shift_y.shape[2]):
-            yindex = 0
-            while yindex < shift_y.shape[1]:
-                if mask_y[xindex, yindex, zindex] < 0.5:
-                    stop = yindex + 1
-                    while stop < shift_y.shape[1] and mask_y[xindex, stop, zindex] < 0.5:
-                        stop += 1
-                    first = yindex
-                    start_value = (
-                        shift_y[xindex, first - 1, zindex]
-                        if first > 0
-                        else np.float32(0.0)
-                    )
-                    if stop < shift_y.shape[1]:
-                        end_value = shift_y[xindex, stop, zindex]
-                        last = stop
-                    else:
-                        end_value = start_value
-                        last = shift_y.shape[1] - 1
-                    if first == 0:
-                        start_value = end_value
-                    width = last - first
-                    if width == 0:
-                        shift_y[xindex, first, zindex] = start_value
-                    else:
-                        for position in range(first, last + 1):
-                            fraction = np.float32(position - first) / np.float32(width)
-                            shift_y[xindex, position, zindex] = np.float32(
-                                (end_value - start_value) * fraction + start_value
-                            )
-                    yindex = last
-                yindex += 1
+    mask_y = np.ascontiguousarray(mask_y, dtype=np.uint8)
+    _rigidextend_y_kernel(shift_y, mask_y)
     if sign < 0:
         shift_y = shift_y[:, ::-1, :]
     return np.moveaxis(shift_y, 1, axis), filled
@@ -306,44 +341,53 @@ def regularize_voxel_shift(
 
 @njit(cache=True, nogil=True, parallel=True, fastmath=False)
 def _forward_warp_y(source: np.ndarray, shift: np.ndarray) -> np.ndarray:
-    """Forward-warp along positive y in FUGUE image-space half-voxel allocation order."""
+    """O(N_x * N_y * N_z) forward warp along +y using bounded half-voxel overlap."""
 
+    nx, ny, nz = source.shape
     output = np.zeros(source.shape, dtype=np.float32)
-    line_count = source.shape[0] * source.shape[2]
+    line_count = nx * nz
     for line in prange(line_count):
-        xindex = line // source.shape[2]
-        zindex = line - xindex * source.shape[2]
-        for yindex in range(source.shape[1]):
-            center = np.float32(yindex) + shift[xindex, yindex, zindex]
-            if yindex + 1 < source.shape[1]:
-                next_center = (
-                    np.float32(yindex + 1) + shift[xindex, yindex + 1, zindex]
-                )
-            else:
-                next_center = center + np.float32(1.0)
-            if yindex > 0:
-                previous_center = (
-                    np.float32(yindex - 1) + shift[xindex, yindex - 1, zindex]
-                )
-            else:
-                previous_center = center - np.float32(1.0)
-            right_edge = np.float32(0.5) * (center + next_center)
-            left_edge = np.float32(0.5) * (center + previous_center)
-            intensity = source[xindex, yindex, zindex]
-            for target in range(source.shape[1]):
-                for endpoint in range(2):
-                    first = left_edge if endpoint == 0 else center
-                    second = center if endpoint == 0 else right_edge
-                    lower = min(first, second)
-                    upper = max(first, second)
-                    left = max(lower, np.float32(target) - np.float32(0.5))
-                    right = min(upper, np.float32(target) + np.float32(0.5))
+        xindex = line // nz
+        zindex = line - xindex * nz
+        for yindex in range(ny):
+            intensity = float(source[xindex, yindex, zindex])
+            if intensity == 0.0:
+                continue
+            center = float(yindex) + float(shift[xindex, yindex, zindex])
+            next_center = (
+                float(yindex + 1) + float(shift[xindex, yindex + 1, zindex])
+                if yindex + 1 < ny
+                else center + 1.0
+            )
+            prev_center = (
+                float(yindex - 1) + float(shift[xindex, yindex - 1, zindex])
+                if yindex > 0
+                else center - 1.0
+            )
+            left_edge = 0.5 * (center + prev_center)
+            right_edge = 0.5 * (center + next_center)
+            for endpoint in range(2):
+                first = left_edge if endpoint == 0 else center
+                second = center if endpoint == 0 else right_edge
+                lower = first if first <= second else second
+                upper = second if first <= second else first
+                width = upper - lower
+                if width <= 0.0:
+                    continue
+                t0 = max(0, int(np.floor(lower + 0.5)))
+                t1 = min(ny - 1, int(np.ceil(upper - 0.5)))
+                if t0 > t1:
+                    continue
+                scale = 0.5 * intensity / width
+                for target in range(t0, t1 + 1):
+                    t_left = float(target) - 0.5
+                    t_right = float(target) + 0.5
+                    left = lower if lower >= t_left else t_left
+                    right = upper if upper <= t_right else t_right
                     length = right - left
-                    width = upper - lower
-                    if length > np.float32(0.0) and width > np.float32(0.0):
+                    if length > 0.0:
                         output[xindex, target, zindex] = np.float32(
-                            output[xindex, target, zindex]
-                            + np.float32(0.5) * intensity * length / width
+                            float(output[xindex, target, zindex]) + scale * length
                         )
     return output
 
@@ -356,7 +400,7 @@ def forward_warp_magnitude(
     workers: int = 8,
     affine: np.ndarray | None = None,
 ) -> np.ndarray:
-    """执行 FUGUE 前向变形并恢复存储轴；未指定 affine 时输入须已是内部排列。"""
+    """Run FUGUE forward warping and restore storage axes; input must be internal if affine is omitted."""
 
     source = np.asarray(magnitude, dtype=np.float32)
     shift = np.asarray(voxel_shift, dtype=np.float32)
@@ -375,10 +419,10 @@ def forward_warp_magnitude(
     if sign < 0:
         source_y = source_y[:, ::-1, :]
         shift_y = shift_y[:, ::-1, :]
-    set_available_numba_threads(workers)
-    warped = _forward_warp_y(
-        np.ascontiguousarray(source_y), np.ascontiguousarray(shift_y)
-    )
+    with numba_threads(workers):
+        warped = _forward_warp_y(
+            np.ascontiguousarray(source_y), np.ascontiguousarray(shift_y)
+        )
     if sign < 0:
         warped = warped[:, ::-1, :]
     return np.moveaxis(warped, 1, axis)
@@ -478,13 +522,14 @@ def run_fieldmap(
     )
     mask_dwi = (mask_dwi_float >= np.float32(0.5)).astype(np.uint8)
     shift = voxel_shift_from_field(field_dwi, dwell_seconds, phase_encoding_direction)
-    shift, filled_mask_dwi = regularize_voxel_shift(
+    unmasked_shift, filled_mask_dwi = regularize_voxel_shift(
         shift, mask_dwi, phase_encoding_direction, affine=b0_affine
     )
-    shift = np.multiply(shift, filled_mask_dwi, dtype=np.float32)
+    # FSL fugue -u unwarps using the unmasked rigidextend_y field; mask only --saveshift.
     displacement = displacement_from_voxel_shift(
-        shift, b0_affine, phase_encoding_direction
+        unmasked_shift, b0_affine, phase_encoding_direction
     )
+    shift = np.multiply(unmasked_shift, filled_mask_dwi, dtype=np.float32)
     corrected = resample_image(
         b0,
         b0_affine,

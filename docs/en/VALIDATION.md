@@ -6,6 +6,19 @@
 
 This page summarizes test coverage, numerical verification against FSL 6.0.4 and SimNIBS 4.6.0, and CPU/CUDA agreement by release and processing stage. Runtime measurements are reported separately in [Benchmarks](BENCHMARKS.md).
 
+## v0.6.0 validation — 2026-12-26
+
+| Check | Result | Notes |
+| --- | --- | --- |
+| Regression suite (`pytest -m "not slow"`) | **920 passed, 46 skipped, 0 failed** | Optional external FSL/SimNIBS probes skip automatically when absent |
+| Targeted FLIRT / T1 suite | **112 passed, 0 failed** | Covers flat FP64 trilinear, blocked CR, shared pyramids, and T1 registration |
+| Precision and static audit | `0` occurrences of `fastmath=True` across all 58 source files | `float32` storage, strict IEEE-754 `float64` compute |
+| Core operator parity (`fastmath=False`) | WLS `1.32e-14 – 1.53e-14`; Jacobi `7.96e-16`; FLIRT `< 1e-14`; block FNIRT CPU/CUDA matvec & PCG `1.30e-15 – 3.93e-15` | Tested across `f64`/`f32`, with/without `grad_dev`, `estimate_intensity=False/True`, and LM damping |
+| Real Level-1 FNIRT Hessian (`27,853×27,853`, 25.8M nnz) | CPU vs CUDA max abs `2.220e-16` (1 ULP), rel L2 `3.246e-18` | Measured on RTX 2080 Ti |
+| End-to-end HCP 108-volume runs (CPU & CUDA) | Both completed cleanly, `saved=0`, zero GPU imports on CPU | Accuracy matches or improves on `v0.4.0`/`v0.5.0` against FSL 6.0.4 |
+
+On the `v0.6.0` HCP 108-volume runs, raw-space `DTI_tensor`, `DTI_FA`, `DTI_sse`, and `FA2T1.mat` are identical (`0.000e+00`) between CPU and CUDA; final `valid_mask` Dice is `0.999997`, and `FA2T1_warp` differs by median `0.0049 mm`, P99 `0.063 mm`, max `0.231 mm` (reflecting 1-ULP sensitivity of the 27k-DOF PCG solver at `tol=1e-3`). Compared against FSL 6.0.4, raw brain-mask Dice improves from `0.996115` to `0.996247`, `FA2T1.mat` linear max difference drops from `1.270e-3` to `1.065e-3` (`0.1488 mm` translation), and final T1-space tensor P99 drops from `9.717e-6` to `6.975e-6 (CPU) / 7.518e-6 (GPU)`.
+
 ## v0.4.0 validation — 2026-10-14
 
 | Check | Result | Configuration |

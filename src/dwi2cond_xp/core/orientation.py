@@ -227,7 +227,7 @@ def reorient_tensor6_voxel(
 
 
 def fsl_component_basis_transform(source_affine: np.ndarray) -> np.ndarray:
-    """返回原 FSL 分量基到 canonical 存储 FSL 分量基的正交变换。"""
+    """Return the orthogonal map from the source FSL basis to the canonical FSL basis."""
 
     orientation = fsl_canonical_orientation(source_affine)
     basis = voxel_basis_transform(orientation)
@@ -243,7 +243,7 @@ def fsl_component_basis_transform(source_affine: np.ndarray) -> np.ndarray:
 
 
 def reorient_bvecs_fsl(bvecs: np.ndarray, source_affine: np.ndarray) -> np.ndarray:
-    """把逐行 (N,3) 的 FSL bvec 转到重排后的图像 FSL 分量基。"""
+    """Rotate row-major (N, 3) FSL bvecs into the reoriented image's FSL basis."""
 
     vectors = np.asarray(bvecs)
     if vectors.ndim != 2 or vectors.shape[1] != 3:
@@ -255,7 +255,7 @@ def reorient_bvecs_fsl(bvecs: np.ndarray, source_affine: np.ndarray) -> np.ndarr
 
 
 def validate_fsl_raw_sampling(image: nib.spatialimages.SpatialImage) -> None:
-    """raw array-only 算法尚未区分 pixdim 与 sform 尺度时明确拒绝。"""
+    """Reject distinct pixdim and sform scales in raw array-only entry points."""
 
     if not np.allclose(
         image.header.get_zooms()[:3],
@@ -270,12 +270,12 @@ def validate_fsl_raw_sampling(image: nib.spatialimages.SpatialImage) -> None:
 
 
 def _stream_canonical_float32(source, input_file, output_file, orientation) -> Path:
-    """规范方向、无缩放的 float32 图像直接流式解压，NiBabel 仍生成输出头。"""
+    """Stream-decompress canonical unscaled float32 volumes while letting NiBabel build headers."""
     voxel_map = nib.orientations.inv_ornt_aff(orientation, source.shape[:3])
     qform = source.get_qform() @ voxel_map
     sform = source.get_sform() @ voxel_map
     qcode, scode = int(source.header["qform_code"]), int(source.header["sform_code"])
-    # 零步长占位视图只提供形状和 dtype，不分配或计算全体积数据。
+    # Zero-stride placeholder view provides shape and dtype without allocating volume memory.
     placeholder = np.broadcast_to(np.float32(0), source.shape)
     image = nib.Nifti1Image(placeholder, sform if scode > 0 else qform, source.header.copy())
     image.set_qform(qform, qcode)
@@ -302,7 +302,7 @@ def _stream_canonical_float32(source, input_file, output_file, orientation) -> P
                     raise EOFError("Incomplete gzip NIfTI image")
                 target.write(block)
                 remaining -= len(block)
-            # 完整图像后的读取触发标准 gzip 尾部校验；不复制额外 padding。
+            # Read trailing bytes to trigger standard gzip CRC/truncation checks without extra copies.
             stream.read(1)
         staged.replace(output)
     finally:
@@ -320,10 +320,10 @@ def write_fsl_reoriented(
     component_mode: str = "physical",
     stream_canonical: bool = False,
 ) -> Path:
-    """无插值地重排存储轴，并按显式类型转换张量或 grad-dev 分量。
+    """Reorient storage axes without interpolation and transform tensor or grad-dev components.
 
-    physical 模式保持原物理方向；simnibs46-literal 仅重排体素。
-    grad-dev 九分量使用 FSL/HCP 列主序。
+    physical preserves physical orientation; simnibs46-literal reorders voxels only.
+    Nine-component grad-dev uses FSL/HCP column-major order.
     """
 
     if component_kind not in (None, "tensor", "grad-dev"):
@@ -333,7 +333,7 @@ def write_fsl_reoriented(
 
     output = Path(output_file)
     overwrite_input = output.exists() and Path(input_file).samefile(output)
-    # Windows 禁止截断仍被映射的文件；同文件及硬链接读取时就避开 memmap。
+    # Windows forbids truncating active mmaps; avoid memmap when overwriting in place or hard-linked.
     source = nib.load(str(input_file), mmap=not overwrite_input)
     qform_code = int(source.header["qform_code"])
     sform_code = int(source.header["sform_code"])
@@ -355,7 +355,7 @@ def write_fsl_reoriented(
     source_values = np.asanyarray(source.dataobj)
     if float32:
         source_values = np.asarray(source_values, dtype=np.float32)
-    # 写盘按 NIfTI 的列主序遍历；保留重排视图，避免先复制成行主序再搬回。
+    # NIfTI writes in Fortran order; keep the reordered view to avoid C->F round-trip copies.
     values = nib.orientations.apply_orientation(source_values, orientation)
     if component_kind is not None:
         expected = 6 if component_kind == "tensor" else 9
@@ -364,7 +364,7 @@ def write_fsl_reoriented(
         if component_mode == "physical":
             basis = fsl_component_basis_transform(active_affine)
             if np.issubdtype(values.dtype, np.floating) and np.all(np.isfinite(values)):
-                # 基变换是带符号的轴置换，无需展开九分量矩阵并进行稠密乘法。
+                # Basis change is a signed axis permutation; no need to expand a 9x9 matrix multiply.
                 axes = np.argmax(np.abs(basis), axis=1)
                 signs = basis[np.arange(3), axes]
                 components = (
@@ -383,10 +383,10 @@ def write_fsl_reoriented(
                     multipliers.append(signs[row] * signs[column])
                 values = values[..., indices]
                 values *= np.asarray(multipliers, dtype=values.dtype)
-                # 稠密乘法中的零加法会将负零变成正零，保留此序列化细节。
+                # Adding zero in the dense multiply normalizes -0.0 to +0.0; preserve that detail.
                 values[values == 0] = 0
             else:
-                # 非有限或整数输入继续沿用原稠密乘法的传播与类型转换规则。
+                # Non-finite or integer inputs follow the dense multiply's propagation and casting rules.
                 matrices = (
                     tensor6_to_matrix(values) if component_kind == "tensor"
                     else values.reshape(values.shape[:3] + (3, 3)).swapaxes(-1, -2)
@@ -400,7 +400,7 @@ def write_fsl_reoriented(
                     dtype=values.dtype,
                 )
     if nonnegative:
-        # 钳位不能修改输入 memmap；列主序副本可直接用于后续写盘。
+        # Do not mutate input memmaps during clamping; a Fortran copy writes directly to disk.
         values = np.array(values, copy=True, order="F")
         np.maximum(values, 0.0, out=values)
     new_voxel_to_old_voxel = nib.orientations.inv_ornt_aff(
@@ -417,7 +417,7 @@ def write_fsl_reoriented(
     header.set_data_dtype(np.float32 if float32 else source.get_data_dtype())
     output.parent.mkdir(parents=True, exist_ok=True)
     if overwrite_input:
-        # 同文件或硬链接覆盖会先截断 memmap；写盘前必须脱离输入存储。
+        # Overwriting the same file or hard link truncates mmaps first; detach storage before saving.
         values = np.array(values, copy=True, order="F")
     image = nib.Nifti1Image(values, new_active_affine, header)
     image.set_qform(qform, qform_code)

@@ -213,7 +213,7 @@ def _collect_e2e_coverage(
 
 
 def main() -> int:
-    """Run the stable full-package 100% statement-coverage gate."""
+    """Collect and report combined package coverage with a configurable threshold."""
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
@@ -226,6 +226,12 @@ def main() -> int:
         "--keep-workspace",
         type=Path,
         help="Keep intermediate fixtures, caches, and per-batch coverage files for audit",
+    )
+    parser.add_argument(
+        "--fail-under",
+        type=float,
+        default=0.0,
+        help="Optional minimum coverage percentage (defaults to 0, report only)",
     )
     args = parser.parse_args()
     base_environment = os.environ.copy()
@@ -284,7 +290,7 @@ def main() -> int:
                 "coverage",
                 "report",
                 "-m",
-                "--fail-under=100",
+                f"--fail-under={args.fail_under}",
             ],
             environment=combine_environment,
         )

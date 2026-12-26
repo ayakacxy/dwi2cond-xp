@@ -71,6 +71,7 @@ def test_mesh_topology_geometry_and_rasterization_are_deterministic() -> None:
     assert empty_score == 0.0
 
 
+@pytest.mark.slow
 def test_bet_reference_and_optimized_backends_preserve_contract() -> None:
     values = _sphere()
     reference = bet_brain_mask(values, np.full(3, 2.0), workers=1, backend="reference")

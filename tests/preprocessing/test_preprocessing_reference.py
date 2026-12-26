@@ -307,6 +307,7 @@ def test_frozen_reference_assets_are_public_safe_and_structurally_complete() -> 
     }.issubset(item["metric"] for item in legacy_gate["thresholds"])
 
 
+@pytest.mark.slow
 def test_synthetic_preprocessing_generator_is_deterministic(tmp_path: Path) -> None:
     root = Path(__file__).parents[2]
     tool = root / "tools" / "generate_synthetic_preprocessing_fixtures.py"

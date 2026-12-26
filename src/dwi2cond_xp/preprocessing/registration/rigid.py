@@ -6,14 +6,16 @@ import gzip
 import json
 from collections.abc import Callable, Sequence
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
 import nibabel as nib
 import numpy as np
-from numba import njit
+from numba import njit, prange
 from scipy.ndimage import affine_transform, map_coordinates
 
+from dwi2cond_xp.core.runtime import numba_threads
 from dwi2cond_xp.core.image_ops import select_b0_indices
 from dwi2cond_xp.core.orientation import validate_fsl_raw_sampling
 from dwi2cond_xp.core.resampling import resample_image
@@ -224,7 +226,7 @@ def _intensity_center_scaled_mm(
     if abs(total) < 1e-5:
         return np.zeros(3, dtype=np.float64)
     spacing = _spacing_vector(spacing_mm)
-    # 广播单轴坐标，复用乘积空间并保留原坐标阵列的 C 序规约。
+    # Broadcast 1D axes and reuse product buffers to preserve C-order coordinate reductions.
     products = np.empty(values.shape, dtype=np.float64, order="C")
     center = np.empty(3, dtype=np.float64)
     for axis in range(3):
@@ -238,7 +240,7 @@ def _intensity_center_scaled_mm(
 
 @njit(cache=True, nogil=True, fastmath=False)
 def _resample_b0_affine_kernel(source, mapping):
-    """融合原始 b0 的坐标生成和三线性采样，近外推边界时交回参考实现。"""
+    """Fuse raw b0 coordinate generation and trilinear sampling; fall back near extrapolation edges."""
     out = np.empty(source.shape, np.float32)
     border = False
     nx, ny, nz = source.shape
@@ -271,7 +273,7 @@ def _resample_b0_affine_kernel(source, mapping):
 
 
 def _intensity_center_projected(values, spacing_mm):
-    """沿轴投影后计算强度重心，避免三个全体积乘积数组；规约使用 float64。"""
+    """Compute intensity center of gravity via axis projections in float64 without full-volume copies."""
     weights = values.astype(np.float64) - float(np.min(values))
     total = float(np.sum(weights))
     if abs(total) < 1e-5:
@@ -287,18 +289,18 @@ def _intensity_center_projected(values, spacing_mm):
 
 
 def _resample_b0_affine(moving, affine, shape, reference_affine, world_transform, **kwargs):
-    """只供原始 b0 最终同网格采样使用；保持 extraslice 的硬边界规则。"""
+    """Used only by final same-grid raw b0 resampling with strict extraslice boundary rules."""
     inverse_source = np.linalg.inv(affine)
     inverse_world = np.linalg.inv(world_transform)
     mapping = inverse_source @ inverse_world @ reference_affine
-    # 用绝对值传播估计重结合的舍入误差，覆盖大平移抵消和非等距网格。
+    # Propagate absolute-value rounding error bounds across large translations and anisotropic grids.
     magnitude = np.abs(inverse_source) @ np.abs(inverse_world) @ np.abs(reference_affine)
     bound = 64 * np.finfo(np.float64).eps * np.max(magnitude[:3] @ np.r_[np.asarray(shape)-1, 1])
     if bound < 1e-7:
         sampled, near_border = _resample_b0_affine_kernel(moving, mapping)
         if not near_border:
             return sampled
-    # 大误差界或接近 -1/size 时，沿用原矩阵次序决定包含或排除。
+    # Fall back to the original matrix evaluation order when the error bound straddles -1/size.
     return resample_image(moving, affine, shape, reference_affine, world_transform, **kwargs)
 @njit(cache=True, nogil=True)
 def _sample_smoothed_linear_kernel(
@@ -368,20 +370,16 @@ def _sample_smoothed_linear_kernel(
                 c1 = c01 * (1.0 - dy) + c11 * dy
                 full_moving[x, y, z] = np.float32(c0 * (1.0 - dz) + c1 * dz)
 
-                weight = np.float32(1.0)
+                weight = 1.0
                 coordinates = (coordinate_x, coordinate_y, coordinate_z)
                 for axis in range(3):
                     coordinate = coordinates[axis]
-                    if coordinate < smooth_voxels[axis]:
-                        weight = np.float32(
-                            weight * (coordinate / smooth_voxels[axis])
-                        )
                     distance_to_high = upper[axis] - coordinate
-                    if distance_to_high < smooth_voxels[axis]:
-                        weight = np.float32(
-                            weight * (distance_to_high / smooth_voxels[axis])
-                        )
-                full_weights[x, y, z] = max(weight, np.float32(0.0))
+                    if coordinate < smooth_voxels[axis]:
+                        weight *= coordinate / smooth_voxels[axis]
+                    elif distance_to_high < smooth_voxels[axis]:
+                        weight *= distance_to_high / smooth_voxels[axis]
+                full_weights[x, y, z] = np.float32(max(weight, 0.0))
                 valid_count += 1
     return valid_count
 
@@ -423,175 +421,218 @@ def _sample_smoothed_linear(
     )
 
 
-@njit(cache=True, nogil=True)
-def _build_normcorr_products(
-    weights: np.ndarray,
+@njit(cache=True, nogil=True, parallel=True, fastmath=False)
+def _fused_smoothed_normcorr_kernel(
     reference: np.ndarray,
     moving: np.ndarray,
-    weighted_fixed: np.ndarray,
-    weighted_moving: np.ndarray,
-    fixed_square: np.ndarray,
-    moving_square: np.ndarray,
-    cross: np.ndarray,
-) -> None:
-    """Build five float32 product arrays in one pass, preserving per-array rounding barriers."""
+    inverse_scaled: np.ndarray,
+    reference_spacing_mm: np.ndarray,
+    moving_spacing_mm: np.ndarray,
+    smooth_voxels: np.ndarray,
+    upper: np.ndarray,
+) -> tuple[int, float, float, float, float, float, float]:
+    """Single-pass register-fused smoothed normalized correlation in float64."""
 
-    nx, ny, nz = weights.shape
-    for x in range(nx):
+    nx, ny, nz = reference.shape
+    mnx, mny, mnz = moving.shape
+    rx_mm, ry_mm, rz_mm = reference_spacing_mm[0], reference_spacing_mm[1], reference_spacing_mm[2]
+    inv_mx, inv_my, inv_mz = 1.0 / moving_spacing_mm[0], 1.0 / moving_spacing_mm[1], 1.0 / moving_spacing_mm[2]
+    a00, a01, a02, a03 = inverse_scaled[0, 0] * inv_mx, inverse_scaled[0, 1] * inv_mx, inverse_scaled[0, 2] * inv_mx, inverse_scaled[0, 3] * inv_mx
+    a10, a11, a12, a13 = inverse_scaled[1, 0] * inv_my, inverse_scaled[1, 1] * inv_my, inverse_scaled[1, 2] * inv_my, inverse_scaled[1, 3] * inv_my
+    a20, a21, a22, a23 = inverse_scaled[2, 0] * inv_mz, inverse_scaled[2, 1] * inv_mz, inverse_scaled[2, 2] * inv_mz, inverse_scaled[2, 3] * inv_mz
+    sx, sy, sz = smooth_voxels[0], smooth_voxels[1], smooth_voxels[2]
+    ux, uy, uz = upper[0], upper[1], upper[2]
+
+    s_valid = np.zeros(nx, dtype=np.int64)
+    s_w = np.zeros(nx, dtype=np.float64)
+    s_r = np.zeros(nx, dtype=np.float64)
+    s_m = np.zeros(nx, dtype=np.float64)
+    s_rr = np.zeros(nx, dtype=np.float64)
+    s_mm = np.zeros(nx, dtype=np.float64)
+    s_rm = np.zeros(nx, dtype=np.float64)
+
+    for x in prange(nx):
+        xm = x * rx_mm
+        vc = 0
+        acc_w = 0.0
+        acc_r = 0.0
+        acc_m = 0.0
+        acc_rr = 0.0
+        acc_mm = 0.0
+        acc_rm = 0.0
         for y in range(ny):
+            ym = y * ry_mm
+            bx = a00 * xm + a01 * ym + a03
+            by = a10 * xm + a11 * ym + a13
+            bz = a20 * xm + a21 * ym + a23
             for z in range(nz):
-                weighted_fixed[x, y, z] = np.float32(
-                    weights[x, y, z] * reference[x, y, z]
-                )
-                weighted_moving[x, y, z] = np.float32(
-                    weights[x, y, z] * moving[x, y, z]
-                )
-                fixed_square[x, y, z] = np.float32(
-                    weighted_fixed[x, y, z] * reference[x, y, z]
-                )
-                moving_square[x, y, z] = np.float32(
-                    weighted_moving[x, y, z] * moving[x, y, z]
-                )
-                cross[x, y, z] = np.float32(
-                    weighted_fixed[x, y, z] * moving[x, y, z]
-                )
+                zm = z * rz_mm
+                cx = bx + a02 * zm
+                cy = by + a12 * zm
+                cz = bz + a22 * zm
+                if cx < 0.0 or cy < 0.0 or cz < 0.0 or cx > ux or cy > uy or cz > uz:
+                    continue
+                x0 = int(np.floor(cx))
+                y0 = int(np.floor(cy))
+                z0 = int(np.floor(cz))
+                dx = cx - x0
+                dy = cy - y0
+                dz = cz - z0
+                x1 = x0 + 1 if x0 + 1 < mnx else mnx - 1
+                y1 = y0 + 1 if y0 + 1 < mny else mny - 1
+                z1 = z0 + 1 if z0 + 1 < mnz else mnz - 1
+                omx = 1.0 - dx
+                c00 = float(moving[x0, y0, z0]) * omx + float(moving[x1, y0, z0]) * dx
+                c01 = float(moving[x0, y0, z1]) * omx + float(moving[x1, y0, z1]) * dx
+                c10 = float(moving[x0, y1, z0]) * omx + float(moving[x1, y1, z0]) * dx
+                c11 = float(moving[x0, y1, z1]) * omx + float(moving[x1, y1, z1]) * dx
+                c0 = c00 * (1.0 - dy) + c10 * dy
+                c1 = c01 * (1.0 - dy) + c11 * dy
+                mov = c0 * (1.0 - dz) + c1 * dz
+
+                w = 1.0
+                if cx < sx:
+                    w *= cx / sx
+                elif ux - cx < sx:
+                    w *= (ux - cx) / sx
+                if cy < sy:
+                    w *= cy / sy
+                elif uy - cy < sy:
+                    w *= (uy - cy) / sy
+                if cz < sz:
+                    w *= cz / sz
+                elif uz - cz < sz:
+                    w *= (uz - cz) / sz
+                if w < 0.0:
+                    w = 0.0
+                ref = float(reference[x, y, z])
+                wr = w * ref
+                wm = w * mov
+                acc_w += w
+                acc_r += wr
+                acc_m += wm
+                acc_rr += wr * ref
+                acc_mm += wm * mov
+                acc_rm += wr * mov
+                vc += 1
+        s_valid[x] = vc
+        s_w[x] = acc_w
+        s_r[x] = acc_r
+        s_m[x] = acc_m
+        s_rr[x] = acc_rr
+        s_mm[x] = acc_mm
+        s_rm[x] = acc_rm
+
+    valid_count = 0
+    total_w = 0.0
+    total_r = 0.0
+    total_m = 0.0
+    total_rr = 0.0
+    total_mm = 0.0
+    total_rm = 0.0
+    for x in range(nx):
+        valid_count += s_valid[x]
+        total_w += s_w[x]
+        total_r += s_r[x]
+        total_m += s_m[x]
+        total_rr += s_rr[x]
+        total_mm += s_mm[x]
+        total_rm += s_rm[x]
+    return valid_count, total_w, total_r, total_m, total_rr, total_mm, total_rm
 
 
-@njit(cache=True, nogil=True)
-def _numpy_pairwise_leaf_float32(
-    values: np.ndarray, start: int, count: int
-) -> np.float32:
-    """Evaluate a leaf of at most 128 elements in NumPy's pairwise sum."""
+@njit(cache=True, nogil=True, fastmath=False)
+def _fused_smoothed_normcorr_serial(
+    reference: np.ndarray,
+    moving: np.ndarray,
+    inverse_scaled: np.ndarray,
+    reference_spacing_mm: np.ndarray,
+    moving_spacing_mm: np.ndarray,
+    smooth_voxels: np.ndarray,
+    upper: np.ndarray,
+) -> tuple[int, float, float, float, float, float, float]:
+    """Serial single-pass fused normalized correlation cost for outer volume pools."""
 
-    if count < 8:
-        result = np.float32(-0.0)
-        for index in range(count):
-            result = np.float32(result + values[start + index])
-        return result
-    partial = np.empty(8, dtype=np.float32)
-    for index in range(8):
-        partial[index] = values[start + index]
-    stop = count - (count % 8)
-    index = 8
-    while index < stop:
-        for offset in range(8):
-            partial[offset] = np.float32(
-                partial[offset] + values[start + index + offset]
-            )
-        index += 8
-    left = np.float32(
-        np.float32(partial[0] + partial[1])
-        + np.float32(partial[2] + partial[3])
-    )
-    right = np.float32(
-        np.float32(partial[4] + partial[5])
-        + np.float32(partial[6] + partial[7])
-    )
-    result = np.float32(left + right)
-    while index < count:
-        result = np.float32(result + values[start + index])
-        index += 1
-    return result
+    nx, ny, nz = reference.shape
+    mnx, mny, mnz = moving.shape
+    rx_mm, ry_mm, rz_mm = reference_spacing_mm[0], reference_spacing_mm[1], reference_spacing_mm[2]
+    inv_mx, inv_my, inv_mz = 1.0 / moving_spacing_mm[0], 1.0 / moving_spacing_mm[1], 1.0 / moving_spacing_mm[2]
+    a00, a01, a02, a03 = inverse_scaled[0, 0] * inv_mx, inverse_scaled[0, 1] * inv_mx, inverse_scaled[0, 2] * inv_mx, inverse_scaled[0, 3] * inv_mx
+    a10, a11, a12, a13 = inverse_scaled[1, 0] * inv_my, inverse_scaled[1, 1] * inv_my, inverse_scaled[1, 2] * inv_my, inverse_scaled[1, 3] * inv_my
+    a20, a21, a22, a23 = inverse_scaled[2, 0] * inv_mz, inverse_scaled[2, 1] * inv_mz, inverse_scaled[2, 2] * inv_mz, inverse_scaled[2, 3] * inv_mz
+    sx, sy, sz = smooth_voxels[0], smooth_voxels[1], smooth_voxels[2]
+    ux, uy, uz = upper[0], upper[1], upper[2]
 
-
-@njit(cache=True, nogil=True)
-def _numpy_pairwise_sum_float32(values: np.ndarray, start: int, count: int) -> np.float32:
-    """Reproduce NumPy's float32 pairwise sum with PW_BLOCKSIZE=128 on a contiguous axis."""
-
-    if count <= 128:
-        return _numpy_pairwise_leaf_float32(values, start, count)
-    starts = np.empty(64, dtype=np.int64)
-    counts = np.empty(64, dtype=np.int64)
-    states = np.zeros(64, dtype=np.int8)
-    left_results = np.empty(64, dtype=np.float32)
-    depth = 0
-    starts[0] = start
-    counts[0] = count
-    result = np.float32(-0.0)
-    while depth >= 0:
-        current_start = starts[depth]
-        current_count = counts[depth]
-        if current_count <= 128:
-            result = _numpy_pairwise_leaf_float32(
-                values, current_start, current_count
-            )
-            depth -= 1
-        elif states[depth] == 0:
-            half = current_count // 2
-            half -= half % 8
-            states[depth] = 1
-            depth += 1
-            starts[depth] = current_start
-            counts[depth] = half
-            states[depth] = 0
-            continue
-        elif states[depth] == 1:
-            left_results[depth] = result
-            half = current_count // 2
-            half -= half % 8
-            states[depth] = 2
-            depth += 1
-            starts[depth] = current_start + half
-            counts[depth] = current_count - half
-            states[depth] = 0
-            continue
-        else:
-            result = np.float32(left_results[depth] + result)
-            depth -= 1
-        if depth < 0:
-            return result
-
-
-@njit(cache=True, nogil=True)
-def _fsl_six_sums(
-    first: np.ndarray,
-    second: np.ndarray,
-    third: np.ndarray,
-    fourth: np.ndarray,
-    fifth: np.ndarray,
-    sixth: np.ndarray,
-) -> tuple[np.float32, np.float32, np.float32, np.float32, np.float32, np.float32]:
-    """Complete six independent x/y/z float32 grouped reductions in one pass."""
-
-    nx, ny, nz = first.shape
-    z_values = np.empty((6, nz), dtype=np.float32)
-    for z in range(nz):
-        z0 = z1 = z2 = z3 = z4 = z5 = np.float32(0.0)
+    valid_count = 0
+    total_w = 0.0
+    total_r = 0.0
+    total_m = 0.0
+    total_rr = 0.0
+    total_mm = 0.0
+    total_rm = 0.0
+    for x in range(nx):
+        xm = x * rx_mm
         for y in range(ny):
-            x0 = x1 = x2 = x3 = x4 = x5 = np.float32(0.0)
-            for x in range(nx):
-                x0 = np.float32(x0 + first[x, y, z])
-                x1 = np.float32(x1 + second[x, y, z])
-                x2 = np.float32(x2 + third[x, y, z])
-                x3 = np.float32(x3 + fourth[x, y, z])
-                x4 = np.float32(x4 + fifth[x, y, z])
-                x5 = np.float32(x5 + sixth[x, y, z])
-            z0 = np.float32(z0 + x0)
-            z1 = np.float32(z1 + x1)
-            z2 = np.float32(z2 + x2)
-            z3 = np.float32(z3 + x3)
-            z4 = np.float32(z4 + x4)
-            z5 = np.float32(z5 + x5)
-        z_values[0, z] = z0
-        z_values[1, z] = z1
-        z_values[2, z] = z2
-        z_values[3, z] = z3
-        z_values[4, z] = z4
-        z_values[5, z] = z5
-    totals = np.empty(6, dtype=np.float32)
-    for index in range(6):
-        totals[index] = _numpy_pairwise_sum_float32(z_values[index], 0, nz)
-    return (
-        totals[0],
-        totals[1],
-        totals[2],
-        totals[3],
-        totals[4],
-        totals[5],
-    )
+            ym = y * ry_mm
+            bx = a00 * xm + a01 * ym + a03
+            by = a10 * xm + a11 * ym + a13
+            bz = a20 * xm + a21 * ym + a23
+            for z in range(nz):
+                zm = z * rz_mm
+                cx = bx + a02 * zm
+                cy = by + a12 * zm
+                cz = bz + a22 * zm
+                if cx < 0.0 or cy < 0.0 or cz < 0.0 or cx > ux or cy > uy or cz > uz:
+                    continue
+                x0 = int(np.floor(cx))
+                y0 = int(np.floor(cy))
+                z0 = int(np.floor(cz))
+                dx = cx - x0
+                dy = cy - y0
+                dz = cz - z0
+                x1 = x0 + 1 if x0 + 1 < mnx else mnx - 1
+                y1 = y0 + 1 if y0 + 1 < mny else mny - 1
+                z1 = z0 + 1 if z0 + 1 < mnz else mnz - 1
+                omx = 1.0 - dx
+                c00 = float(moving[x0, y0, z0]) * omx + float(moving[x1, y0, z0]) * dx
+                c01 = float(moving[x0, y0, z1]) * omx + float(moving[x1, y0, z1]) * dx
+                c10 = float(moving[x0, y1, z0]) * omx + float(moving[x1, y1, z0]) * dx
+                c11 = float(moving[x0, y1, z1]) * omx + float(moving[x1, y1, z1]) * dx
+                c0 = c00 * (1.0 - dy) + c10 * dy
+                c1 = c01 * (1.0 - dy) + c11 * dy
+                mov = c0 * (1.0 - dz) + c1 * dz
+
+                w = 1.0
+                if cx < sx:
+                    w *= cx / sx
+                elif ux - cx < sx:
+                    w *= (ux - cx) / sx
+                if cy < sy:
+                    w *= cy / sy
+                elif uy - cy < sy:
+                    w *= (uy - cy) / sy
+                if cz < sz:
+                    w *= cz / sz
+                elif uz - cz < sz:
+                    w *= (uz - cz) / sz
+                if w < 0.0:
+                    w = 0.0
+                ref = float(reference[x, y, z])
+                wr = w * ref
+                wm = w * mov
+                total_w += w
+                total_r += wr
+                total_m += wm
+                total_rr += wr * ref
+                total_mm += wm * mov
+                total_rm += wr * mov
+                valid_count += 1
+    return valid_count, total_w, total_r, total_m, total_rr, total_mm, total_rm
 
 
 class _SmoothedNormCorr:
+    """Single-pass fused normalized correlation cost without 3D product buffers."""
+
     def __init__(
         self,
         reference: np.ndarray,
@@ -601,26 +642,24 @@ class _SmoothedNormCorr:
         degrees_of_freedom: int = 6,
         smooth_mm: float = 1.0,
         moving_spacing_mm: float | Sequence[float] | None = None,
+        *,
+        parallel: bool = False,
     ) -> None:
-        self.reference = reference.astype(np.float32, copy=False)
-        self.moving = moving.astype(np.float32, copy=False)
+        self.reference = np.ascontiguousarray(reference, dtype=np.float32)
+        self.moving = np.ascontiguousarray(moving, dtype=np.float32)
         self.spacing_mm = _spacing_vector(spacing_mm)
         self.moving_spacing_mm = (
             self.spacing_mm
             if moving_spacing_mm is None
             else _spacing_vector(moving_spacing_mm)
         )
-        self.center = center
+        self.center = np.asarray(center, dtype=np.float64)
         self.degrees_of_freedom = degrees_of_freedom
-        self.smooth_voxels = smooth_mm / self.moving_spacing_mm
+        self.smooth_voxels = np.ascontiguousarray(
+            smooth_mm / self.moving_spacing_mm, dtype=np.float64
+        )
         self.upper = np.asarray(self.moving.shape, dtype=np.float64) - 1.0001
-        self.full_weights = np.zeros(self.reference.shape, dtype=np.float32)
-        self.full_moving = np.zeros(self.reference.shape, dtype=np.float32)
-        self.weighted_fixed = np.empty(self.reference.shape, dtype=np.float32)
-        self.weighted_moving = np.empty(self.reference.shape, dtype=np.float32)
-        self.fixed_square = np.empty(self.reference.shape, dtype=np.float32)
-        self.moving_square = np.empty(self.reference.shape, dtype=np.float32)
-        self.cross = np.empty(self.reference.shape, dtype=np.float32)
+        self.parallel = bool(parallel)
         self.evaluations = 0
 
     def __call__(self, parameters: np.ndarray) -> float:
@@ -631,54 +670,37 @@ class _SmoothedNormCorr:
             else affine_matrix(parameters, self.center)
         )
         inverse_scaled = np.linalg.inv(transform)
-        valid_count = _sample_smoothed_linear(
+        kernel = (
+            _fused_smoothed_normcorr_kernel
+            if self.parallel
+            else _fused_smoothed_normcorr_serial
+        )
+        (
+            valid_count,
+            count,
+            sum_fixed,
+            sum_moving,
+            fixed_square,
+            moving_square,
+            cross,
+        ) = kernel(
+            self.reference,
             self.moving,
             inverse_scaled,
             self.spacing_mm,
+            self.moving_spacing_mm,
             self.smooth_voxels,
             self.upper,
-            self.full_weights,
-            self.full_moving,
-            self.moving_spacing_mm,
         )
-        if valid_count < 3:
+        if valid_count < 3 or count <= 2.0:
             return 1.0
-        _build_normcorr_products(
-            self.full_weights,
-            self.reference,
-            self.full_moving,
-            self.weighted_fixed,
-            self.weighted_moving,
-            self.fixed_square,
-            self.moving_square,
-            self.cross,
+        variance_fixed = fixed_square / (count - 1.0) - (sum_fixed * sum_fixed) / (
+            count * count
         )
-        (
-            count_value,
-            sum_fixed_value,
-            sum_moving_value,
-            fixed_square_value,
-            moving_square_value,
-            cross_value,
-        ) = _fsl_six_sums(
-            self.full_weights,
-            self.weighted_fixed,
-            self.weighted_moving,
-            self.fixed_square,
-            self.moving_square,
-            self.cross,
+        variance_moving = moving_square / (count - 1.0) - (sum_moving * sum_moving) / (
+            count * count
         )
-        count = float(count_value)
-        if count <= 2.0:
-            return 1.0
-        sum_fixed = float(sum_fixed_value)
-        sum_moving = float(sum_moving_value)
-        variance_fixed = float(fixed_square_value) / (count - 1.0)
-        variance_fixed -= sum_fixed * sum_fixed / (count * count)
-        variance_moving = float(moving_square_value) / (count - 1.0)
-        variance_moving -= sum_moving * sum_moving / (count * count)
-        covariance = float(cross_value) / (count - 1.0)
-        covariance -= sum_fixed * sum_moving / (count * count)
+        covariance = cross / (count - 1.0) - (sum_fixed * sum_moving) / (count * count)
         if variance_fixed <= 0.0 or variance_moving <= 0.0:
             return 1.0
         correlation = covariance / np.sqrt(variance_fixed * variance_moving)
@@ -749,7 +771,8 @@ def _line_search(
             or (candidate - x1) * direction < 0
             or (candidate - maximum) * direction > 0
         ):
-            candidate = xm + 1.6 * (x2 - xm)
+            # Match FSL optimise.cc:159 extrapolation fallback.
+            candidate = xm + 1.6 * (x2 - x1)
         value = evaluate(candidate)
         if (candidate - xm) * (candidate - x1) < 0:
             if value < ym:
@@ -809,6 +832,7 @@ def _optimize_one_stage(
     parameter_axes: Sequence[int] | None = None,
     smooth_mm: float = 1.0,
     moving_spacing_mm: float | Sequence[float] | None = None,
+    parallel: bool = False,
 ) -> tuple[np.ndarray, float, int]:
     moving_spacing = spacing_mm if moving_spacing_mm is None else moving_spacing_mm
     center = (
@@ -829,6 +853,7 @@ def _optimize_one_stage(
         degrees_of_freedom,
         smooth_mm=smooth_mm,
         moving_spacing_mm=moving_spacing,
+        parallel=parallel,
     )
     tolerances = np.array(
         [0.005] * 3 + [0.2] * 3 + [0.002] * 3 + [0.001] * 3,
@@ -900,13 +925,13 @@ def estimate_rigid_transform(
     multipliers = (0.8, 0.8, 0.1)
     for stage_index, spacing in enumerate(stages_mm):
         fixed_coarse = _isotropic_resample(fixed, voxel_sizes, spacing)
-        moving_coarse = _isotropic_resample(source, voxel_sizes, spacing)
         transform, cost, evaluations = _optimize_one_stage(
             fixed_coarse,
-            moving_coarse,
+            source,
             spacing,
             transform,
             multipliers[min(stage_index, 2)],
+            moving_spacing_mm=voxel_sizes,
         )
         total_evaluations += evaluations
         if total_evaluations > max_evaluations:
@@ -919,7 +944,7 @@ def estimate_rigid_transform(
                 success=False,
                 message="Maximum number of function evaluations was exceeded",
             )
-    original_center = _intensity_center_scaled_mm(source, float(voxel_sizes[0]))
+    original_center = _intensity_center_scaled_mm(source, voxel_sizes)
     return RigidRegistrationResult(
         parameters=_rigid_parameters(transform, original_center),
         scaled_mm_transform=transform,
@@ -975,7 +1000,7 @@ def write_aligned_b0_mean(
     moving_spacing = np.asarray(voxel_sizes, dtype=np.float64)
     center_function = _intensity_center_projected if fast_preparation else _intensity_center_scaled_mm
     original_centers = [
-        center_function(volume, float(voxel_sizes[0]))
+        center_function(volume, voxel_sizes)
         for volume in volumes
     ]
     stage_centers = None
@@ -989,6 +1014,7 @@ def write_aligned_b0_mean(
                 or fixed_stage.shape[2] * float(spacing) < 20.0
             ):
                 fix_2d = True
+                # Match FSL mcflirt, which pads the stage-0 reference twice under fix2D.
                 fixed_stage = np.pad(
                     fixed_stage, ((0, 0), (0, 0), (1, 1)), mode="edge"
                 )
@@ -1012,7 +1038,7 @@ def write_aligned_b0_mean(
         parameter_axes = (2, 3, 4) if fix_2d else None
         smooth_mm = 0.1 if fix_2d else 1.0
         if stage_centers is None:
-            # 移动图像与其采样间距在三层优化中保持相同；只算一次重心。
+            # Moving image and voxel spacing stay constant across all three stages; compute COG once.
             stage_centers = (
                 original_centers
                 if not fix_2d and np.all(moving_spacing == voxel_sizes[0])
@@ -1025,6 +1051,8 @@ def write_aligned_b0_mean(
         order = list(range(reference_position + 1, len(volumes))) + list(
             range(reference_position - 1, -1, -1)
         )
+
+        use_kernel_parallel = stage_index == 0 and workers > 1
 
         def optimize(position: int) -> tuple[int, np.ndarray, float, int]:
             arguments = (
@@ -1042,37 +1070,44 @@ def write_aligned_b0_mean(
                     parameter_axes=parameter_axes,
                     smooth_mm=smooth_mm,
                     moving_spacing_mm=moving_spacing,
+                    parallel=use_kernel_parallel,
                 )
             else:
                 transform, cost, count = _optimize_one_stage(
-                    *arguments, moving_spacing_mm=moving_spacing
+                    *arguments,
+                    moving_spacing_mm=moving_spacing,
+                    parallel=use_kernel_parallel,
                 )
             return position, transform, cost, count
 
+        executor = None
         if stage_index == 0 or workers == 1:
+            thread_ctx = numba_threads(workers) if use_kernel_parallel else numba_threads(1)
             results = map(optimize, order)
         else:
+            thread_ctx = nullcontext()
             executor = ThreadPoolExecutor(max_workers=workers)
             results = executor.map(optimize, order)
         try:
-            for position, transform, cost, count in results:
-                stage_output[position] = transform
-                costs[position] = cost
-                evaluations[position] += count
-                progress_done += 1
-                if progress is not None:
-                    progress(progress_done, progress_total)
-                if evaluations[position] > max_evaluations:
-                    raise RuntimeError(
-                        f"Rigid registration exceeded the evaluation limit for DWI volume "
-                        f"{int(b0_indices[position])}"
-                    )
-                if stage_index == 0:
-                    neighbour = position + (1 if position > reference_position else -1)
-                    if 0 <= neighbour < len(volumes) - 1:
-                        matrices[neighbour] = transform.copy()
+            with thread_ctx:
+                for position, transform, cost, count in results:
+                    stage_output[position] = transform
+                    costs[position] = cost
+                    evaluations[position] += count
+                    progress_done += 1
+                    if progress is not None:
+                        progress(progress_done, progress_total)
+                    if evaluations[position] > max_evaluations:
+                        raise RuntimeError(
+                            f"Rigid registration exceeded the evaluation limit for DWI volume "
+                            f"{int(b0_indices[position])}"
+                        )
+                    if stage_index == 0:
+                        neighbour = position + (1 if position > reference_position else -1)
+                        if 0 <= neighbour < len(volumes) - 1:
+                            matrices[neighbour] = transform.copy()
         finally:
-            if stage_index > 0 and workers > 1:
+            if executor is not None:
                 executor.shutdown()
         matrices = stage_output
 

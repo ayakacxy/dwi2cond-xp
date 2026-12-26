@@ -185,7 +185,7 @@ def test_complete_workflow_writes_stage_manifests_and_reuses_cache(
         "completed",
     ]
     assert calls == {"preprocess": 3, "registration": 3, "qa": 3}
-    # 即使关闭 FEM，改变方向策略也不能复用记录旧策略的 QA。
+    # Even with FEM disabled, changing orientation policy must invalidate QA recorded under the old policy.
     literal_basis = workflow.Dwi2CondPipelineConfig(**{
         **config.__dict__, "basis_mode": "simnibs46-literal",
     })
@@ -207,7 +207,7 @@ def test_complete_workflow_writes_stage_manifests_and_reuses_cache(
 def test_nomoco_preparation_dependency_recovers_a_corrupt_producer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """生产者损坏时重新准备，保留两次独立拟合与原始负信号。"""
+    """Re-prepare when producer outputs are corrupt, keeping two fits and raw negative signals."""
 
     import dwi2cond_xp.preprocessing.workflows.nomoco as nomoco
 
@@ -522,7 +522,7 @@ def test_eddy_nonlinear_and_all_fem_modes_form_one_explicit_dag(
         return SimpleNamespace()
 
     def fake_eddy(*args, **kwargs):
-        # 原始 DWI 的 affine 必须留给 EDDY，以同步转换梯度分量基。
+        # Pass the raw DWI affine to EDDY so gradient basis conversion stays synchronized.
         assert Path(args[0]) == config.data
         assert Path(args[3]).name == "nodif_brain_mask.nii.gz"
         assert "eddy_mask_preparation" in str(args[3])
@@ -1182,7 +1182,7 @@ def test_eddy_requires_both_readout_and_phase_encoding(tmp_path: Path) -> None:
 
 
 def test_qa_failure_keeps_previous_tensor_and_provenance(tmp_path, monkeypatch) -> None:
-    """汇总 QA 失败时，不得先覆盖既有发布文件。"""
+    """A failed summary QA must never overwrite previously published outputs."""
 
     config = _fixture(tmp_path)
     _install_common_workflow_stubs(monkeypatch)
@@ -1221,7 +1221,7 @@ def test_qa_failure_keeps_previous_tensor_and_provenance(tmp_path, monkeypatch) 
 
 
 def test_eddy_qa_consumes_reoriented_field_grid(tmp_path, monkeypatch) -> None:
-    """外部场图的原存储方向不同，最终 QA 应消费 EDDY 准备后的场图。"""
+    """Final QA must consume the EDDY-prepared fieldmap when storage orientations differ."""
 
     from dwi2cond_xp.preprocessing.workflows.qa import build_pipeline_qa
 

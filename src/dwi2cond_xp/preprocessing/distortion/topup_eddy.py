@@ -51,7 +51,7 @@ def run_topup_eddy_nifti(
     component_mode: str = "physical",
     progress: TopupEddyProgress | None = None,
 ) -> dict[str, object]:
-    """执行反向相位编码准备、TOPUP、BET 和 EDDY，并保留原始梯度坐标供入口转换。"""
+    """Run reverse-PE preparation, TOPUP, BET, and EDDY while preserving gradient coordinates."""
 
     if not np.isfinite(readout_seconds) or not 0.01 <= readout_seconds <= 0.2:
         raise ValueError("readout seconds must be finite and within [0.01, 0.2]")
@@ -59,8 +59,12 @@ def run_topup_eddy_nifti(
         raise ValueError("TOPUP phase-encoding direction must be x, x-, y, or y-")
     if component_mode not in ("physical", "simnibs46-literal"):
         raise ValueError("component_mode must be physical or simnibs46-literal")
-    validate_fsl_raw_sampling(nib.load(str(dwi_file)))
-    validate_fsl_raw_sampling(nib.load(str(reverse_phase_encoding_file)))
+    dwi_image_in = nib.load(str(dwi_file))
+    reverse_image_in = nib.load(str(reverse_phase_encoding_file))
+    if len(reverse_image_in.shape) not in (3, 4):
+        raise ValueError("reverse phase-encoding input must be three- or four-dimensional")
+    validate_fsl_raw_sampling(dwi_image_in)
+    validate_fsl_raw_sampling(reverse_image_in)
     root = Path(output_directory)
     preparation = root / "topup_preparation"
     topup = root / "topup"
@@ -80,8 +84,18 @@ def run_topup_eddy_nifti(
         nonnegative=False,
     )
     reverse_image = nib.load(str(reverse_reoriented))
-    if len(reverse_image.shape) != 4:
-        raise ValueError("reverse phase-encoding input must be four-dimensional")
+    if len(reverse_image.shape) == 3:
+        reverse_data = np.asarray(reverse_image.dataobj, dtype=np.float32)[..., None]
+        reverse_header = reverse_image.header.copy()
+        reverse_header.set_data_shape(reverse_data.shape)
+        reverse_header.set_data_dtype(np.float32)
+        reverse_4d = nib.Nifti1Image(reverse_data, reverse_image.affine, reverse_header)
+        reverse_4d.set_qform(reverse_image.get_qform(), int(reverse_image.header["qform_code"]))
+        reverse_4d.set_sform(reverse_image.get_sform(), int(reverse_image.header["sform_code"]))
+        nib.save(reverse_4d, str(reverse_reoriented))
+        reverse_image = nib.load(str(reverse_reoriented))
+    elif len(reverse_image.shape) != 4:
+        raise ValueError("reverse phase-encoding input must be three- or four-dimensional")
     reverse_bvals = preparation / "reverse_pe_bvals"
     np.savetxt(
         reverse_bvals,
@@ -95,7 +109,7 @@ def run_topup_eddy_nifti(
         forward_reoriented,
         bvals_file,
         preparation / "forward_b0_mean.nii.gz",
-        b0_threshold=0.0,
+        b0_threshold=100.0,
         workers=workers,
     )
     if progress is not None:
@@ -105,7 +119,7 @@ def run_topup_eddy_nifti(
         reverse_reoriented,
         reverse_bvals,
         preparation / "reverse_b0_mean.nii.gz",
-        b0_threshold=0.0,
+        b0_threshold=100.0,
         workers=workers,
     )
     if progress is not None:

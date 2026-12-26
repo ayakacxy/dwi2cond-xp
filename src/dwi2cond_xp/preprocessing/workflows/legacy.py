@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
+from contextlib import nullcontext
 import json
 import sys
 from pathlib import Path
@@ -16,7 +17,7 @@ from scipy.linalg import polar
 
 from dwi2cond_xp.dti.gradients import load_gradients
 from dwi2cond_xp.dti.nifti import fit_dti_nifti
-from dwi2cond_xp.core.runtime import set_available_numba_threads
+from dwi2cond_xp.core.runtime import numba_threads
 from ..brain_mask import write_bet_brain_mask
 from ..registration.flirt import register_flirt_nosearch_mutual_information
 from ..distortion.fieldmap import run_fieldmap_nifti
@@ -131,6 +132,7 @@ def _register_mcflirt_series(
     workers: int,
     stages_mm: Sequence[float] = (8.0, 4.0, 4.0),
     max_evaluations: int = 1200,
+    active_indices: Sequence[int] | None = None,
     progress: Callable[[int, int], None] | None = None,
 ) -> tuple[list[np.ndarray], list[int], list[float]]:
     """Reproduce MCFLIRT's three-stage per-volume optimization with an external reference."""
@@ -158,7 +160,11 @@ def _register_mcflirt_series(
     matrices = [np.eye(4, dtype=np.float64) for _ in volumes]
     evaluations = [0 for _ in volumes]
     costs = [0.0 for _ in volumes]
-    total = len(stages_mm) * len(volumes)
+    if active_indices is None:
+        total = len(stages_mm) * len(volumes)
+    else:
+        unique_active = sorted(set(active_indices))
+        total = (max(unique_active) + 1) + (len(stages_mm) - 1) * len(unique_active)
     done = 0
     reference_cache: dict[float, np.ndarray] = {}
     moving_cache: list[np.ndarray] | None = None
@@ -173,6 +179,7 @@ def _register_mcflirt_series(
                 or fixed_stage.shape[2] * float(spacing) < 20.0
             ):
                 fix_2d = True
+                # Match FSL mcflirt, which pads the stage-0 reference twice under fix2D.
                 fixed_stage = np.pad(
                     fixed_stage, ((0, 0), (0, 0), (1, 1)), mode="edge"
                 )
@@ -199,6 +206,8 @@ def _register_mcflirt_series(
         ]
         stage_output = [matrix.copy() for matrix in matrices]
 
+        use_kernel_parallel = stage_index == 0 and workers > 1
+
         def optimize(position: int) -> tuple[int, np.ndarray, float, int]:
             arguments = (
                 fixed,
@@ -215,18 +224,29 @@ def _register_mcflirt_series(
                     parameter_axes=parameter_axes,
                     smooth_mm=smooth_mm,
                     moving_spacing_mm=moving_spacing,
+                    parallel=use_kernel_parallel,
                 )
             else:
                 matrix, cost, count = _optimize_one_stage(
-                    *arguments, moving_spacing_mm=moving_spacing
+                    *arguments,
+                    moving_spacing_mm=moving_spacing,
+                    parallel=use_kernel_parallel,
                 )
             return position, matrix, cost, count
 
-        positions = list(range(len(volumes)))
+        if active_indices is None:
+            positions = list(range(len(volumes)))
+        elif stage_index == 0:
+            # Stage 0 propagates initial transforms sequentially up to the last active volume.
+            positions = list(range(max(active_indices) + 1))
+        else:
+            positions = sorted(set(active_indices))
         if stage_index == 0 or workers == 1:
+            thread_ctx = numba_threads(workers) if use_kernel_parallel else numba_threads(1)
             results = map(optimize, positions)
             executor = None
         elif sys.platform.startswith("linux"):
+            thread_ctx = nullcontext()
             executor = ProcessPoolExecutor(max_workers=min(workers, len(volumes)))
             payloads = []
             for position in positions:
@@ -248,25 +268,27 @@ def _register_mcflirt_series(
         else:
             # Spawn entry points keep Windows and macOS cross-platform safe; Linux
             # benchmarks use forked processes to bypass the GIL.
+            thread_ctx = nullcontext()
             executor = ThreadPoolExecutor(max_workers=min(workers, len(volumes)))
             results = executor.map(optimize, positions)
         try:
-            for position, matrix, cost, count in results:
-                stage_output[position] = matrix
-                costs[position] = cost
-                evaluations[position] += count
-                if evaluations[position] > max_evaluations:
-                    raise RuntimeError(
-                        f"Legacy registration exceeded the evaluation limit for DWI volume {position}"
-                    )
-                # MCFLIRT propagates the current result to the next volume only in
-                # the first 8 mm stage; the source boundary condition preserves an
-                # independent identity starting point for the last volume.
-                if stage_index == 0 and position + 1 < len(volumes) - 1:
-                    matrices[position + 1] = matrix.copy()
-                done += 1
-                if progress is not None:
-                    progress(done, total)
+            with thread_ctx:
+                for position, matrix, cost, count in results:
+                    stage_output[position] = matrix
+                    costs[position] = cost
+                    evaluations[position] += count
+                    if evaluations[position] > max_evaluations:
+                        raise RuntimeError(
+                            f"Legacy registration exceeded the evaluation limit for DWI volume {position}"
+                        )
+                    # MCFLIRT propagates the current result to the next volume only in
+                    # the first 8 mm stage; the source boundary condition preserves an
+                    # independent identity starting point for the last volume.
+                    if stage_index == 0 and position + 1 < len(volumes) - 1:
+                        matrices[position + 1] = matrix.copy()
+                    done += 1
+                    if progress is not None:
+                        progress(done, total)
         finally:
             if executor is not None:
                 executor.shutdown()
@@ -309,21 +331,24 @@ def _resample_series(
     if interpolation.startswith("sinc"):
         # The sinc kernel is already parallel over output points; keep the outer
         # volume loop sequential to avoid nested thread pools.
-        set_available_numba_threads(workers)
+        thread_ctx = numba_threads(workers)
         results = map(sample, items)
         executor = None
     elif workers == 1:
+        thread_ctx = nullcontext()
         results = map(sample, items)
         executor = None
     else:
+        thread_ctx = nullcontext()
         executor = ThreadPoolExecutor(max_workers=min(workers, len(items)))
         results = executor.map(sample, items)
     ordered: list[np.ndarray] = [np.empty(0, dtype=np.float32) for _ in items]
     try:
-        for done, (index, volume) in enumerate(results, start=1):
-            ordered[index] = volume
-            if progress is not None:
-                progress(done, len(items))
+        with thread_ctx:
+            for done, (index, volume) in enumerate(results, start=1):
+                ordered[index] = volume
+                if progress is not None:
+                    progress(done, len(items))
     finally:
         if executor is not None:
             executor.shutdown()
@@ -333,7 +358,7 @@ def _resample_series(
 def _rotate_bvecs(
     bvals: np.ndarray, bvecs: np.ndarray, fsl_matrices: Sequence[np.ndarray]
 ) -> np.ndarray:
-    """在梯度所属的 FSL scaled-mm 基内提取并应用最终仿射旋转。"""
+    """Extract and apply the final affine rotation in the FSL scaled-mm basis of the gradients."""
 
     rotated = np.asarray(bvecs, dtype=np.float64).copy()
     for index, (bvalue, matrix) in enumerate(zip(bvals, fsl_matrices, strict=True)):
@@ -619,6 +644,7 @@ def run_legacy_nifti(
         degrees_of_freedom=6,
         workers=workers,
         max_evaluations=max_evaluations,
+        active_indices=tuple(int(i) for i in b0_indices),
         progress=(None if progress is None else lambda done, total: progress("direct_b0_6dof", done, total)),
     )
     for index in b0_indices:
@@ -733,7 +759,9 @@ def run_legacy_nifti(
             "pass1_evaluations": pass1_evaluations,
             "pass2_evaluations": pass2_evaluations,
             "direct_b0_evaluations": b0_evaluations,
-            "direct_b0_evaluated_volume_count": len(volumes),
+            "direct_b0_evaluated_volume_count": sum(
+                1 for count in b0_evaluations if count > 0
+            ),
             "pass1_costs": pass1_costs,
             "pass2_costs": pass2_costs,
             "direct_b0_costs": b0_costs,

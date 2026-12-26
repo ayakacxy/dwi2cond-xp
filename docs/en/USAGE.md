@@ -178,7 +178,7 @@ CPU is the default. To enable both optional CUDA backends during nonlinear regis
 dwi2cond-xp run-pipeline raw_dwi.nii.gz bvals bvecs m2m_subject workflow_gpu --fnirt-device cuda --ppd-device cuda --workers 8
 ```
 
-`--fnirt-device cuda` requires Numba CUDA; `--ppd-device cuda` additionally requires CuPy. These options also apply to `register-t1-nonlinear` and `run-prefit-pipeline` (LM/PCG and file I/O remain on CPU). See [Reproducibility](REPRODUCIBILITY.md) for dependency details.
+Both `--fnirt-device cuda` (separable spline Hessian assembly and GPU-resident diagonal PCG) and `--ppd-device cuda` (single-kernel fused PPD) require Numba CUDA and CuPy; NIfTI file writes remain on CPU. These options also apply to `register-t1-nonlinear` and `run-prefit-pipeline`. See [Reproducibility](REPRODUCIBILITY.md) for dependency details.
 
 ## SimNIBS 4.6 integration
 

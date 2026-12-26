@@ -103,15 +103,54 @@ def test_topup_eddy_uses_reverse_4d_and_corrected_b0_mask(
     assert ("topup_corrected_b0_bet", 1, 1) in progress
 
 
-def test_topup_eddy_rejects_three_dimensional_reverse_input(tmp_path: Path) -> None:
+def test_topup_eddy_accepts_three_dimensional_reverse_input(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     dwi = tmp_path / "dwi.nii.gz"
     reverse = tmp_path / "reverse.nii.gz"
     _nifti(dwi, np.ones((2, 2, 2, 2)))
     _nifti(reverse, np.ones((2, 2, 2)))
     (tmp_path / "bvals").write_text("0 1000\n", encoding="utf-8")
     (tmp_path / "bvecs").write_text("0 1\n0 0\n0 0\n", encoding="utf-8")
+    captured: dict[str, object] = {}
 
-    with pytest.raises(ValueError, match="four-dimensional"):
+    def fake_topup(forward_mean, reverse_mean, output_dir, **kwargs):
+        captured["forward_shape"] = nib.load(forward_mean).shape
+        captured["reverse_shape"] = nib.load(reverse_mean).shape
+        captured["output_dir"] = Path(output_dir)
+        return {"status": "completed", "outputs": {}}
+
+    monkeypatch.setattr(module, "run_topup_nifti", fake_topup)
+    monkeypatch.setattr(module, "write_bet_brain_mask", lambda *a, **k: {})
+    monkeypatch.setattr(
+        module, "run_eddy_nifti", lambda *a, **k: {"status": "completed", "outputs": {}}
+    )
+    with pytest.raises((FileNotFoundError, OSError, KeyError, ValueError)):
+        module.run_topup_eddy_nifti(
+            dwi,
+            tmp_path / "bvals",
+            tmp_path / "bvecs",
+            reverse,
+            tmp_path / "output",
+            readout_seconds=0.05,
+            phase_encoding_direction="y",
+        )
+    assert captured["forward_shape"] == (2, 2, 2)
+    assert captured["reverse_shape"] == (2, 2, 2)
+
+
+@pytest.mark.parametrize("reverse_shape", [(2, 2), (2, 2, 2, 1, 1)])
+def test_topup_eddy_rejects_invalid_reverse_ndim(
+    tmp_path: Path, reverse_shape: tuple[int, ...]
+) -> None:
+    dwi = tmp_path / "dwi.nii.gz"
+    reverse = tmp_path / "reverse.nii.gz"
+    _nifti(dwi, np.ones((2, 2, 2, 2)))
+    _nifti(reverse, np.ones(reverse_shape))
+    (tmp_path / "bvals").write_text("0 1000\n", encoding="utf-8")
+    (tmp_path / "bvecs").write_text("0 1\n0 0\n0 0\n", encoding="utf-8")
+
+    with pytest.raises(ValueError, match="3D or 4D|four-dimensional|three- or four-dimensional"):
         module.run_topup_eddy_nifti(
             dwi,
             tmp_path / "bvals",

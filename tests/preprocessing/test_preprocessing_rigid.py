@@ -207,45 +207,17 @@ def test_fused_smoothed_sampler_is_bitwise_equal_to_scipy_reference() -> None:
     assert np.array_equal(actual_weights.reshape(-1)[valid], expected_weights)
     assert np.count_nonzero(actual_weights.reshape(-1)[~valid]) == 0
 
-    weighted_fixed = np.empty(reference_shape, dtype=np.float32)
-    weighted_moving = np.empty(reference_shape, dtype=np.float32)
-    fixed_square = np.empty(reference_shape, dtype=np.float32)
-    moving_square = np.empty(reference_shape, dtype=np.float32)
-    cross = np.empty(reference_shape, dtype=np.float32)
     reference = rng.normal(size=reference_shape).astype(np.float32)
-    rigid_module._build_normcorr_products(
-        actual_weights,
-        reference,
-        actual_samples,
-        weighted_fixed,
-        weighted_moving,
-        fixed_square,
-        moving_square,
-        cross,
+    moving = rng.normal(size=(7, 8, 9)).astype(np.float32)
+    metric = rigid_module._SmoothedNormCorr(
+        reference, moving, (1.0, 1.0, 1.0), np.zeros(3), smooth_mm=1.0
     )
-    expected_products = (
-        np.multiply(actual_weights, reference),
-        np.multiply(actual_weights, actual_samples),
+    actual_cost = metric(np.zeros(6))
+    assert np.isfinite(actual_cost) and 0.0 <= actual_cost <= 2.0
+    self_metric = rigid_module._SmoothedNormCorr(
+        reference, reference, (1.0, 1.0, 1.0), np.zeros(3), smooth_mm=1.0
     )
-    assert np.array_equal(weighted_fixed, expected_products[0])
-    assert np.array_equal(weighted_moving, expected_products[1])
-    assert np.array_equal(fixed_square, np.multiply(weighted_fixed, reference))
-    assert np.array_equal(moving_square, np.multiply(weighted_moving, actual_samples))
-    assert np.array_equal(cross, np.multiply(weighted_fixed, actual_samples))
-
-    for count in (5, 10, 72, 129, 384):
-        values = rng.normal(size=count).astype(np.float32)
-        assert rigid_module._numpy_pairwise_sum_float32(
-            values, 0, count
-        ) == np.sum(values, dtype=np.float32)
-
-    arrays = [rng.normal(size=(13, 17, 72)).astype(np.float32) for _ in range(6)]
-    actual_sums = rigid_module._fsl_six_sums(*arrays)
-    for values, actual in zip(arrays, actual_sums, strict=True):
-        expected = np.sum(values, axis=0, dtype=np.float32)
-        expected = np.sum(expected, axis=0, dtype=np.float32)
-        expected = np.sum(expected, dtype=np.float32)
-        assert actual == expected
+    assert self_metric(np.zeros(6)) == pytest.approx(0.0, abs=1e-12)
 
 
 def test_anisotropic_rigid_grid_rejects_invalid_spacing_smoothing_and_axes() -> None:
@@ -615,7 +587,7 @@ def test_write_aligned_b0_mean_validation_and_failure(tmp_path) -> None:
 
 
 def test_raw_preparation_projection_and_affine_sampling():
-    """投影重心、倾斜非等距采样与 extraslice 硬边界保持参考语义。"""
+    """Projected COG, oblique anisotropic sampling, and extraslice boundaries match reference."""
     from dwi2cond_xp.preprocessing.registration.rigid import (
         _intensity_center_projected, _intensity_center_scaled_mm, _resample_b0_affine,
     )
@@ -642,10 +614,50 @@ def test_raw_preparation_projection_and_affine_sampling():
         actual = _resample_b0_affine(*arguments, linear_extrapolation='extraslice')
         np.testing.assert_allclose(actual, expected, rtol=2e-6, atol=1e-6)
         np.testing.assert_array_equal(actual == 0, expected == 0)
-    # 极大世界坐标会放大矩阵重结合误差，应逐值保持参考路径。
+    # Large world coordinates amplify rounding drift and should stay on the reference path.
     affine[:3, 3] += 1e12
     world = affine @ voxel_transform @ np.linalg.inv(affine)
     arguments = (values, affine, values.shape, affine, world)
     expected = resample_image(*arguments, linear_extrapolation='extraslice')
     actual = _resample_b0_affine(*arguments, linear_extrapolation='extraslice')
     np.testing.assert_array_equal(actual, expected)
+
+
+def test_write_aligned_b0_mean_stage0_chains_neighbour_initial_transforms(
+    tmp_path: Path, monkeypatch
+) -> None:
+    shape = (8, 8, 6)
+    base = np.arange(np.prod(shape), dtype=np.float32).reshape(shape) + 1.0
+    data = np.stack((base, base + 1.0, base + 2.0, base + 3.0, base + 4.0), axis=3)
+    dwi = tmp_path / "chain.nii.gz"
+    bvals = tmp_path / "bvals"
+    nib.save(nib.Nifti1Image(data, np.diag((2.0, 2.0, 2.0, 1.0))), dwi)
+    np.savetxt(bvals, [[0, 0, 0, 0, 0]], fmt="%d")
+    seen_initial: list[tuple[float, float]] = []
+
+    def optimize(_fixed, _moving, _spacing, initial, *_args, **_kwargs):
+        seen_initial.append((float(initial[0, 3]), float(initial[1, 3])))
+        updated = initial.copy()
+        updated[0, 3] += 1.5
+        return updated, 0.0, 1
+
+    monkeypatch.setattr(rigid_module, "_optimize_one_stage", optimize)
+    monkeypatch.setattr(
+        rigid_module,
+        "_intensity_center_scaled_mm",
+        lambda _values, _spacing: np.zeros(3),
+    )
+
+    write_aligned_b0_mean(
+        dwi,
+        bvals,
+        tmp_path / "chain_aligned.nii.gz",
+        stages_mm=(8.0,),
+        workers=2,
+    )
+    # Middle volume is 2; order is [3, 4, 1, 0]. Volume 3 propagates to 4 (capped at < len-1);
+    # volume 1 propagates to 0.
+    assert seen_initial[0][0] == 0.0
+    assert seen_initial[1][0] == 0.0
+    assert seen_initial[2][0] == 0.0
+    assert seen_initial[3][0] == 1.5

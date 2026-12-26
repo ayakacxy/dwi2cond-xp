@@ -1,4 +1,4 @@
-"""以标准 gzip 并行写出大 NIfTI，保留原始未压缩字节与小文件行为。"""
+"""Write large NIfTI files with parallel standard gzip while keeping small/uncompressed behavior."""
 
 from __future__ import annotations
 
@@ -15,13 +15,13 @@ from threading import BoundedSemaphore
 import nibabel as nib
 
 
-_PARALLEL_MIN_BYTES = 64 * 1024 * 1024
-_GZIP_BLOCK_BYTES = 8 * 1024 * 1024
+_PARALLEL_MIN_BYTES = 8 * 1024 * 1024
+_GZIP_BLOCK_BYTES = 4 * 1024 * 1024
 _MAX_COMPRESSION_WORKERS = 8
 
 
 class _GzipSink(io.RawIOBase):
-    """把 NiBabel 序列化字节直接分块压缩，省去未压缩临时文件。"""
+    """Compress NiBabel serialized byte chunks directly without writing an uncompressed temp file."""
 
     def __init__(self, writer: NiftiWriter, output) -> None:
         self.writer = writer
@@ -45,6 +45,10 @@ class _GzipSink(io.RawIOBase):
         view = memoryview(data).cast("B")
         size = len(view)
         while view:
+            if not self.buffer and len(view) >= _GZIP_BLOCK_BYTES:
+                self._submit_bytes(bytes(view[:_GZIP_BLOCK_BYTES]))
+                view = view[_GZIP_BLOCK_BYTES:]
+                continue
             take = min(len(view), _GZIP_BLOCK_BYTES - len(self.buffer))
             self.buffer.extend(view[:take])
             view = view[take:]
@@ -60,8 +64,8 @@ class _GzipSink(io.RawIOBase):
         finally:
             self.writer._slots.release()
 
-    def _submit(self) -> None:
-        # 共用阶段预算；当前文件先消费自己的块，避免多个文件互相等待。
+    def _submit_bytes(self, payload: bytes) -> None:
+        # Share the stage budget; drain this file's own chunks first to avoid deadlock.
         while not self.writer._slots.acquire(blocking=False):
             if self.pending:
                 self._write_next()
@@ -70,13 +74,16 @@ class _GzipSink(io.RawIOBase):
                 break
         try:
             future = self.writer._executor.submit(
-                gzip.compress, bytes(self.buffer), 1, mtime=0,
+                gzip.compress, payload, 1, mtime=0,
             )
         except BaseException:
             self.writer._slots.release()
             raise
-        self.buffer.clear()
         self.pending.append(future)
+
+    def _submit(self) -> None:
+        self._submit_bytes(bytes(self.buffer))
+        self.buffer.clear()
 
     def finish(self) -> None:
         if self.buffer:
@@ -85,7 +92,7 @@ class _GzipSink(io.RawIOBase):
             self._write_next()
 
     def discard(self) -> None:
-        # 失败时等自身任务完成并归还名额，不能让随后文件永久阻塞。
+        # On failure, wait for owned tasks to finish and return permits before raising.
         while self.pending:
             future = self.pending.popleft()
             try:
@@ -97,7 +104,7 @@ class _GzipSink(io.RawIOBase):
 
 
 class NiftiWriter:
-    """一个阶段共用压缩线程及在途块上限，避免逐文件放大线程数。"""
+    """Share compression threads and in-flight chunk limits across one stage."""
 
     def __init__(self, workers: int = 1) -> None:
         count = operator.index(workers)
@@ -114,7 +121,7 @@ class NiftiWriter:
         self._executor.shutdown(wait=True)
 
     def save(self, image: nib.spatialimages.SpatialImage, filename: str | Path) -> None:
-        """完整压缩成功后原子替换；临时文件仅创建于目标所在目录。"""
+        """Atomically replace target after compression completes; temp file lives beside target."""
 
         destination = Path(filename)
         elements = 1
@@ -127,7 +134,7 @@ class NiftiWriter:
             or not destination.name.lower().endswith(".nii.gz")
             or storage_bytes < _PARALLEL_MIN_BYTES
         ):
-            # 原 nib.save 路径也占一个阶段名额，避免小文件与大文件压缩叠加。
+            # Acquire a stage permit on the plain nib.save path too to bound concurrent I/O.
             with self._slots:
                 nib.save(image, str(destination))
             return
@@ -142,7 +149,7 @@ class NiftiWriter:
             staged = Path(name)
             with staged.open("wb") as output:
                 sink = _GzipSink(self, output)
-                # 原 NiBabel writer 负责 header、scaling、字节序和扩展。
+                # Delegate header, scaling, endianness, and extensions to NiBabel's writer.
                 original_map = image.file_map
                 consumed = {
                     key: image.header[key].copy()
@@ -154,7 +161,7 @@ class NiftiWriter:
                     })
                     sink.finish()
                 except BaseException:
-                    # 压缩可能在序列化中途失败；恢复尚未来得及恢复的 header 消费字段。
+                    # Compression may fail mid-serialization; restore header fields before re-raising.
                     for key, value in consumed.items():
                         image.header[key] = value
                     raise
@@ -175,7 +182,7 @@ def save_nifti(
     writer: NiftiWriter | None = None,
     workers: int = 1,
 ) -> None:
-    """使用阶段 writer；独立调用仍明确管理线程与临时文件生命周期。"""
+    """Use a shared stage writer when provided, or manage a local writer lifecycle otherwise."""
 
     if writer is not None:
         writer.save(image, filename)

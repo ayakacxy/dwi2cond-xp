@@ -137,7 +137,23 @@ def _csr_matvec_row_order(
     return result
 
 
-@njit(cache=True, nogil=True)
+@njit(cache=True, nogil=True, fastmath=False)
+def _csr_diagonal_offsets(
+    indices: np.ndarray, indptr: np.ndarray
+) -> np.ndarray:
+    """Locate each diagonal entry offset inside a CSR ``data`` array."""
+
+    n = indptr.size - 1
+    offsets = np.full(n, -1, dtype=np.int64)
+    for row in range(n):
+        for pos in range(indptr[row], indptr[row + 1]):
+            if indices[pos] == row:
+                offsets[row] = pos
+                break
+    return offsets
+
+
+@njit(cache=True, nogil=True, parallel=True, fastmath=False)
 def _fsl_diagonal_pcg_csr(
     data: np.ndarray,
     indices: np.ndarray,
@@ -149,37 +165,63 @@ def _fsl_diagonal_pcg_csr(
     progress_iteration: np.ndarray,
     progress_residual: np.ndarray,
 ) -> tuple[np.ndarray, int, float, bool]:
-    """Run FSL's sparse diagonally preconditioned CG loop inside Numba."""
+    """Run diagonally preconditioned CG with preallocated scratch vectors."""
 
-    solution = np.zeros_like(right_hand_side)
+    n = right_hand_side.size
+    solution = np.zeros(n, dtype=np.float64)
     residual = right_hand_side.copy()
-    norm_rhs = np.linalg.norm(right_hand_side)
+    norm_rhs = 0.0
+    for i in range(n):
+        v = right_hand_side[i]
+        norm_rhs += v * v
+    norm_rhs = np.sqrt(norm_rhs)
     if norm_rhs == 0.0:
         norm_rhs = 1.0
-    relative_residual = np.linalg.norm(residual) / norm_rhs
+    res_sq = 0.0
+    for i in range(n):
+        v = residual[i]
+        res_sq += v * v
+    relative_residual = np.sqrt(res_sq) / norm_rhs
     progress_iteration[0] = 0
     progress_residual[0] = relative_residual
     if relative_residual <= tolerance:
         return solution, 0, relative_residual, True
 
-    direction = np.empty_like(right_hand_side)
+    direction = np.empty(n, dtype=np.float64)
+    preconditioned = np.empty(n, dtype=np.float64)
+    product = np.empty(n, dtype=np.float64)
     previous_rho = 0.0
     for iteration in range(1, max_iterations + 1):
-        preconditioned = residual / diagonal
-        rho = np.dot(residual, preconditioned)
+        rho = 0.0
+        for i in range(n):
+            p = residual[i] / diagonal[i]
+            preconditioned[i] = p
+            rho += residual[i] * p
         if iteration == 1:
-            direction[:] = preconditioned
+            for i in range(n):
+                direction[i] = preconditioned[i]
         else:
-            direction *= rho / previous_rho
-            direction += preconditioned
-        product = _csr_matvec_row_order(data, indices, indptr, direction)
-        denominator = np.dot(direction, product)
+            beta = rho / previous_rho
+            for i in range(n):
+                direction[i] = direction[i] * beta + preconditioned[i]
+        for row in prange(n):
+            value = 0.0
+            for offset in range(indptr[row], indptr[row + 1]):
+                value += data[offset] * direction[indices[offset]]
+            product[row] = value
+        denominator = 0.0
+        for i in range(n):
+            denominator += direction[i] * product[i]
         if denominator == 0.0 or not np.isfinite(denominator):
             raise np.linalg.LinAlgError("PCG encountered a singular search direction")
         alpha = rho / denominator
-        solution += alpha * direction
-        residual -= alpha * product
-        relative_residual = np.linalg.norm(residual) / norm_rhs
+        res_sq = 0.0
+        for i in range(n):
+            solution[i] += alpha * direction[i]
+            r = residual[i] - alpha * product[i]
+            residual[i] = r
+            res_sq += r * r
+        relative_residual = np.sqrt(res_sq) / norm_rhs
         progress_iteration[0] = iteration
         progress_residual[0] = relative_residual
         if relative_residual <= tolerance:
@@ -277,7 +319,7 @@ def fsl_diagonal_pcg(
         active_numba_threads = get_num_threads()
 
         def solve_csr() -> tuple[np.ndarray, int, float, bool]:
-            # 新线程默认使用运行时最大线程数，显式继承调用者的线程上限。
+            # New worker threads default to max runtime threads; inherit caller's cap explicitly.
             previous_threads = get_num_threads()
             try:
                 set_num_threads(active_numba_threads)
@@ -310,7 +352,7 @@ def fsl_diagonal_pcg(
                             float(progress_residual[0]),
                         )
                         last_iteration = iteration
-                    # 计算结束即唤醒，保留进度采样间隔而不人为延长每次求解。
+                    # Wake immediately upon completion instead of waiting out the poll interval.
                     wait((future,), timeout=0.1)
                 solution, iterations, relative_residual, converged = future.result()
             progress(iterations, max_iterations, relative_residual)
@@ -361,6 +403,7 @@ def _copy_hessian(
         raise ValueError("Hessian must match the parameter-vector size")
     if issparse(matrix):
         copied = (csr_matrix if csr else csc_matrix)(matrix, dtype=np.float64, copy=True)
+        copied.sum_duplicates()
         if not np.all(np.isfinite(copied.data)):
             raise ValueError("Hessian contains non-finite values")
         return copied
@@ -373,11 +416,15 @@ def _copy_hessian(
 def _scale_hessian_diagonal(
     matrix: csc_matrix | csr_matrix | np.ndarray,
     factor: float,
+    diag_offsets: np.ndarray | None = None,
 ) -> None:
     if issparse(matrix):
-        diagonal = np.asarray(matrix.diagonal(), dtype=np.float64) * factor
-        matrix.setdiag(diagonal)
-        matrix.sort_indices()
+        if isinstance(matrix, csr_matrix) and diag_offsets is not None and np.all(diag_offsets >= 0):
+            matrix.data[diag_offsets] *= factor
+        else:
+            diagonal = np.asarray(matrix.diagonal(), dtype=np.float64) * factor
+            matrix.setdiag(diagonal)
+            matrix.sort_indices()
     else:
         indices = np.diag_indices_from(matrix)
         matrix[indices] *= factor
@@ -413,6 +460,8 @@ def fsl_levenberg_marquardt(
     previous_success = True
     current_gradient: np.ndarray | None = None
     current_hessian: csc_matrix | csr_matrix | np.ndarray | None = None
+    diag_offsets: np.ndarray | None = None
+    is_operator = False
     trace: list[TopupOptimizationTrace] = []
     status = "maximum_iterations"
 
@@ -424,27 +473,54 @@ def fsl_levenberg_marquardt(
             current_gradient = _finite_gradient(gradient, parameters)
             if progress is not None:
                 progress("hessian", successful_iterations, max_iterations, None)
-            current_hessian = _copy_hessian(hessian(parameters), parameters.size, csr=_csr_hessian)
+            current_hessian = hessian(parameters)
+            is_operator = (
+                hasattr(current_hessian, "scale_diagonal")
+                and hasattr(current_hessian, "solve_pcg")
+            )
+            if not is_operator:
+                current_hessian = _copy_hessian(
+                    current_hessian, parameters.size, csr=_csr_hessian
+                )
+                diag_offsets = (
+                    _csr_diagonal_offsets(current_hessian.indices, current_hessian.indptr)
+                    if isinstance(current_hessian, csr_matrix)
+                    else None
+                )
+            else:
+                diag_offsets = None
             gradient_evaluations += 1
             hessian_evaluations += 1
         assert current_gradient is not None and current_hessian is not None
         factor = (1.0 + damping) / (1.0 + old_damping)
-        _scale_hessian_diagonal(current_hessian, factor)
+        if is_operator:
+            current_hessian.scale_diagonal(factor)
+        else:
+            _scale_hessian_diagonal(current_hessian, factor, diag_offsets)
         inversion_failed = False
         try:
-            solve = fsl_diagonal_pcg(
-                current_hessian,
-                current_gradient,
-                tolerance=equation_tolerance,
-                max_iterations=equation_max_iterations,
-                progress=(
-                    None
-                    if progress is None
-                    else lambda done, total, residual: progress(
-                        "pcg", done, total, residual
-                    )
-                ),
+            pcg_progress = (
+                None
+                if progress is None
+                else lambda done, total, residual: progress(
+                    "pcg", done, total, residual
+                )
             )
+            if is_operator:
+                solve = current_hessian.solve_pcg(
+                    current_gradient,
+                    tolerance=equation_tolerance,
+                    max_iterations=equation_max_iterations,
+                    progress=pcg_progress,
+                )
+            else:
+                solve = fsl_diagonal_pcg(
+                    current_hessian,
+                    current_gradient,
+                    tolerance=equation_tolerance,
+                    max_iterations=equation_max_iterations,
+                    progress=pcg_progress,
+                )
             step = -solve.solution
             attempted_cost = _finite_cost(cost, parameters + step)
             function_evaluations += 1

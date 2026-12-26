@@ -122,7 +122,7 @@ def _anisotropic_intensity_scale(
 def fsl_tensor_basis(
     affine: np.ndarray, *, basis_mode: str = "physical"
 ) -> np.ndarray:
-    """分离体素尺度和方向，并保留用于官方对照的逐句归一化方式。"""
+    """Separate voxel scaling and orientation while preserving per-column normalization."""
 
     if basis_mode not in {"physical", "simnibs46-literal"}:
         raise ValueError("basis_mode must be physical or simnibs46-literal")
@@ -135,7 +135,7 @@ def fsl_tensor_basis(
         raise ValueError("affine contains a zero-length spatial axis")
     if basis_mode == "physical":
         orientation = linear / norms[None, :]
-        # NIfTI sform 的 float32 舍入允许微小误差，剪切不能当作方向旋转。
+        # Allow small NIfTI sform float32 rounding drift; do not treat shear as rotation.
         if not np.allclose(
             orientation.T @ orientation, np.eye(3), rtol=0.0, atol=1.0e-6
         ):
@@ -156,7 +156,7 @@ def fsl_tensor_basis(
 def correct_fsl_tensor_basis(
     tensors: np.ndarray, affine: np.ndarray, *, basis_mode: str = "physical"
 ) -> np.ndarray:
-    """将 FSL 张量分量变换到网格世界坐标，避免体素间距改变特征值。"""
+    """Rotate FSL tensor components into grid world coordinates without scaling eigenvalues."""
 
     tensors = np.asarray(tensors, dtype=np.float64)
     if tensors.ndim != 3 or tensors.shape[-2:] != (3, 3):

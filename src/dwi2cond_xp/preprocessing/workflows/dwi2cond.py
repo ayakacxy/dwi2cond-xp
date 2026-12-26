@@ -824,7 +824,7 @@ def run_dwi2cond_pipeline(
             )
         preprocess_outputs = tuple(eddy_outputs)
         corrected_dwi = eddy_directory / "corrected_dwi.nii.gz"
-        dwi_for_fit = dti_directory / "DWIforfit.nii.gz"
+        dwi_for_fit = dti_directory / "DWIforfit.nii"
         fit_bvals = eddy_directory / "bvals"
         fit_bvecs = eddy_directory / "rotated_bvecs"
         dwi_mask = eddy_directory / "nodif_brain_mask.nii.gz"
@@ -875,7 +875,7 @@ def run_dwi2cond_pipeline(
         if optional is not None:
             preprocess_inputs.append(optional)
     if reuse_nomoco_preparation:
-        # 显式绑定复用文件，而非仅凭文件名或目录存在认定 producer 已完成。
+        # Explicitly bind reused files rather than inferring completion from filenames or directories.
         preprocess_inputs.extend(
             prepared_nomoco / name for name in (
                 "DWIraw.nii", "DWIbvecs", "nodif.nii.gz",
@@ -1463,7 +1463,7 @@ def run_dwi2cond_pipeline(
             ),
         )
         report["geometry_modes"] = geometry_modes
-        # 把方向策略写入同一 QA 端点，阶段缓存会绑定更新后的内容。
+        # Write orientation policy to the same QA endpoint so stage cache binds the updated file.
         qa_file = qa_directory / "pipeline_qa.json"
         temporary = qa_file.with_suffix(".json.tmp")
         temporary.write_text(json.dumps(report, ensure_ascii=False, indent=2, sort_keys=True) + "\n", encoding="utf-8")
@@ -1550,7 +1550,7 @@ def run_dwi2cond_pipeline(
     )
 
     if publish_dependency is not None:
-        # 最终 QA 通过后才替换 m2m 中已发布的张量与 provenance。
+        # Replace published tensors and provenance under m2m only after final QA passes.
         publish_stage = next(stage for stage in stages if stage.name == publish_dependency)
         stages.remove(publish_stage)
         stages.append(publish_stage)

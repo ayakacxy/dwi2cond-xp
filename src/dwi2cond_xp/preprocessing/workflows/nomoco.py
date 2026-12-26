@@ -26,7 +26,7 @@ _IDENTITY_ORIENTATION = np.array([[0.0, 1.0], [1.0, 1.0], [2.0, 1.0]])
 
 
 def _can_reuse_raw_preparation(data_file: str | Path) -> bool:
-    """仅复用本来就需要重新物化的输入，保留直接 mmap 路径的原始 header。"""
+    """Reuse inputs that already require materialization while keeping direct mmap headers intact."""
 
     source = Path(data_file)
     image = nib.load(str(source), mmap=True)
@@ -118,7 +118,7 @@ def _prepare_bvecs(
     *,
     component_mode: str = "physical",
 ) -> np.ndarray:
-    """同步 DWI 存储重排的 FSL 梯度基；恒等转换保留原文件字节。"""
+    """Sync FSL gradient basis to DWI storage reorientation; keep original bytes on identity."""
 
     if component_mode not in ("physical", "simnibs46-literal"):
         raise ValueError("component_mode must be physical or simnibs46-literal")
@@ -257,7 +257,7 @@ def run_nomoco_nifti(
                 component_mode=component_mode,
             )
     else:
-        # producer 已通过 DAG 依赖与文件指纹检查；独立复制避免后续写入别名。
+        # Producer already passed DAG dependency and digest checks; copy to avoid write aliasing.
         fitting_input = paths["materialized"]
         shutil.copyfile(_prepared_directory / "DWIraw.nii", fitting_input)
         shutil.copyfile(_prepared_directory / "DWIbvecs", paths["bvecs"])

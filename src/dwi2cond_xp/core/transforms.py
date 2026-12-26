@@ -177,43 +177,36 @@ def decompose_affine(matrix: np.ndarray, center: np.ndarray | None = None) -> np
     if origin.shape != (3,) or not np.all(np.isfinite(origin)):
         raise ValueError("center must be a finite three-element vector")
     xaxis, yaxis, zaxis = transform[:3, 0], transform[:3, 1], transform[:3, 2]
-    scale_x = np.float32(np.linalg.norm(xaxis))
-    scale_y = np.float32(
-        math.sqrt(
-            float(
-                np.dot(yaxis, yaxis)
-                - (np.dot(xaxis, yaxis) ** 2 / float(scale_x * scale_x))
-            )
+    scale_x = float(np.linalg.norm(xaxis))
+    scale_y = math.sqrt(
+        float(np.dot(yaxis, yaxis) - (np.dot(xaxis, yaxis) ** 2 / (scale_x * scale_x)))
+    )
+    skew_xy = float(np.dot(xaxis, yaxis) / (scale_x * scale_y))
+    xunit = xaxis / scale_x
+    yunit = yaxis / scale_y - skew_xy * xunit
+    scale_z = math.sqrt(
+        float(
+            np.dot(zaxis, zaxis)
+            - np.dot(xunit, zaxis) ** 2
+            - np.dot(yunit, zaxis) ** 2
         )
     )
-    skew_xy = np.float32(np.dot(xaxis, yaxis) / float(scale_x * scale_y))
-    xunit = xaxis / float(scale_x)
-    yunit = yaxis / float(scale_y) - float(skew_xy) * xunit
-    scale_z = np.float32(
-        math.sqrt(
-            float(
-                np.dot(zaxis, zaxis)
-                - np.dot(xunit, zaxis) ** 2
-                - np.dot(yunit, zaxis) ** 2
-            )
-        )
-    )
-    skew_xz = np.float32(np.dot(xunit, zaxis) / float(scale_z))
-    skew_yz = np.float32(np.dot(yunit, zaxis) / float(scale_z))
-    scales = np.diag([float(scale_x), float(scale_y), float(scale_z)])
+    skew_xz = float(np.dot(xunit, zaxis) / scale_z)
+    skew_yz = float(np.dot(yunit, zaxis) / scale_z)
+    scales = np.diag([scale_x, scale_y, scale_z])
     skew = np.array(
-        [[1.0, float(skew_xy), float(skew_xz)], [0.0, 1.0, float(skew_yz)], [0.0, 0.0, 1.0]]
+        [[1.0, skew_xy, skew_xz], [0.0, 1.0, skew_yz], [0.0, 0.0, 1.0]]
     )
     rotation = transform[:3, :3] @ np.linalg.inv(scales) @ np.linalg.inv(skew)
-    cosine_y = np.float32(math.sqrt(rotation[0, 0] ** 2 + rotation[0, 1] ** 2))
-    if cosine_y < np.float32(1e-4):
-        angle_x = np.float32(math.atan2(-rotation[2, 1], rotation[1, 1]))
-        angle_y = np.float32(math.atan2(-rotation[0, 2], 0.0))
-        angle_z = np.float32(0.0)
+    cosine_y = math.sqrt(float(rotation[0, 0] ** 2 + rotation[0, 1] ** 2))
+    if cosine_y < 1e-4:
+        angle_x = math.atan2(float(-rotation[2, 1]), float(rotation[1, 1]))
+        angle_y = math.atan2(float(-rotation[0, 2]), 0.0)
+        angle_z = 0.0
     else:
-        angle_x = np.float32(math.atan2(rotation[1, 2] / cosine_y, rotation[2, 2] / cosine_y))
-        angle_y = np.float32(math.atan2(-rotation[0, 2], cosine_y))
-        angle_z = np.float32(math.atan2(rotation[0, 1] / cosine_y, rotation[0, 0] / cosine_y))
+        angle_x = math.atan2(float(rotation[1, 2]) / cosine_y, float(rotation[2, 2]) / cosine_y)
+        angle_y = math.atan2(float(-rotation[0, 2]), cosine_y)
+        angle_z = math.atan2(float(rotation[0, 1]) / cosine_y, float(rotation[0, 0]) / cosine_y)
     translation = transform[:3, :3] @ origin + transform[:3, 3] - origin
     return np.asarray(
         [
@@ -235,10 +228,11 @@ def decompose_affine(matrix: np.ndarray, center: np.ndarray | None = None) -> np
 def fsl_voxel_to_scaled_mm(
     shape: Sequence[int], affine: np.ndarray, voxel_sizes: Sequence[float] | None = None
 ) -> np.ndarray:
-    """构造 FSL scaled-mm 网格；NIfTI 调用方应传入 header 的 pixdim。
+    """Build the FSL scaled-mm grid; NIfTI callers should pass header pixdim.
 
-    单独的 affine 无法恢复 pixdim；未显式传入时假定其列长度与 pixdim 一致。
-    正行列式存储在 FSL 坐标中沿 x 轴反射。
+    The affine alone cannot recover pixdim when headers diverge; when omitted,
+    column norms are assumed to match pixdim. Positive-determinant storage is
+    reflected along x in FSL internal coordinates.
     """
 
     spatial_shape = tuple(int(value) for value in shape)
@@ -272,7 +266,7 @@ def fsl_matrix_to_world(
     moving_voxel_sizes: Sequence[float] | None = None,
     reference_voxel_sizes: Sequence[float] | None = None,
 ) -> np.ndarray:
-    """使用各图像的 header 体素大小，把 FLIRT 矩阵转为 world 变换。"""
+    """Convert a FLIRT matrix to a world transform using each image's header voxel sizes."""
 
     fsl = _finite_matrix(fsl_matrix, "fsl_matrix")
     moving_world = _finite_matrix(moving_affine, "moving_affine")
@@ -300,7 +294,7 @@ def world_matrix_to_fsl(
     moving_voxel_sizes: Sequence[float] | None = None,
     reference_voxel_sizes: Sequence[float] | None = None,
 ) -> np.ndarray:
-    """使用各图像的 header 体素大小，把 world 变换转为 FLIRT 矩阵。"""
+    """Convert a world transform to a FLIRT matrix using each image's header voxel sizes."""
 
     world = _finite_matrix(world_matrix, "world_matrix")
     moving_world = _finite_matrix(moving_affine, "moving_affine")

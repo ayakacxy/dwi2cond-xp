@@ -42,8 +42,26 @@ def test_extract_release_notes_accepts_tag_without_v_prefix() -> None:
     assert extract_release_notes(changelog, "1.0.0").endswith("Release body.\n")
 
 
+def test_extract_release_notes_combines_actual_v060_languages() -> None:
+    """Both bilingual sections for v0.6.0 exist without leaking v0.5.0 headings."""
+
+    root = Path(__file__).resolve().parents[2]
+    english = (root / "docs/en/CHANGELOG.md").read_text(encoding="utf-8")
+    chinese = (root / "docs/zh/CHANGELOG.md").read_text(encoding="utf-8")
+    notes = extract_release_notes(english, "v0.6.0", chinese_changelog=chinese)
+
+    assert notes.startswith("## dwi2cond-xp v0.6.0\n\n## English\n")
+    assert "## 简体中文\n\n### 概述" in notes
+    assert "### Performance and architecture\n" in notes
+    assert "### 性能与架构升级\n" in notes
+    assert "### Fixed\n" in notes
+    assert "### 修复\n" in notes
+    assert "## [0.5.0]" not in notes
+    assert notes.count("## dwi2cond-xp v0.6.0") == 1
+
+
 def test_extract_release_notes_combines_actual_v040_languages() -> None:
-    """实际版本的双语正文均存在，且不包含前一版的发布章节。"""
+    """Both bilingual sections for the current release exist without the previous release header."""
 
     root = Path(__file__).resolve().parents[2]
     english = (root / "docs/en/CHANGELOG.md").read_text(encoding="utf-8")

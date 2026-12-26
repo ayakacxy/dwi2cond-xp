@@ -8,6 +8,31 @@ Notable changes are listed by release. Detailed test results and timings live in
 
 ## [Unreleased]
 
+## [0.6.0] - 2026-12-26
+
+### Summary
+
+Building on the `v0.5.0` domain-layered architecture, unified two-tier `float32` storage / strict IEEE-754 `float64` compute (`fastmath=False`), aligned additional FSL 6.0.4 and SimNIBS 4.6.0 edge cases, and rewrote the core FNIRT, PPD, FLIRT, DTI fitting, and distortion-correction kernels. On the 8-core HCP 108-volume workflow, CPU execution speeds up **1.71×** (`205.45 → 120.42 s`, single-process `5.78 GiB` peak RSS) and optional CUDA speeds up **1.39×** (`163.34 → 117.27 s`) while cutting peak GPU memory by **89.2%** (`8.83 → 0.96 GiB`).
+
+### Performance and architecture
+
+- Added the separable 3D B-spline engine (`preprocessing/_spline_separable.py`) and shared-index `int32` block FNIRT operators (`FnirtBlockHessianCpu` / `FnirtBlockHessianCuda`). On CUDA, gather, SpMV, and the entire diagonal PCG solver stay resident on the GPU, eliminating 25M-nnz `bmat` assembly and D2H copies (`fnirt_estimation` CPU `93.34 → 27.59 s`).
+- Added an inlined `float64` 3×3 cyclic Jacobi eigensolver (`core/tensor.py`) and single-kernel fused CPU/CUDA PPD, speeding up `warp_resample_ppd` by **3.93× (CPU) / 7.43× (CUDA)** and lowering peak VRAM from `8.83 GiB` to `0.96 GiB`.
+- Upgraded `flirt_cost.py` and `flirt_pyramid.py` with inlined 1D flat `float64` trilinear interpolation and lock-free `shared_numba_threads` concurrent 12/6-DOF registration, lowering `register_t1` from `27.03 s` to `22.84 s`.
+- Replaced `dti/fit.py` with register-level single-pass parallel WLS and moved `dti/nifti.py` to in-process z-slabs (peak processes `9 → 1`), parallelized dual-input QA in `qa.py`, and accelerated TOPUP Hessian (36.1×), affine 6×6 tensor rotation (25.1×), EDDY normal equations (9.55×), fieldmap forward warp (7.48×), and separable Gaussian smoothing (6.09×).
+
+### Fixed
+
+- Removed nested mixed-precision casts and fixed implicit `float(float32)` truncation inside Numba `@njit` kernels, tightening core operator parity to `~1e-15`.
+- Aligned FSL 6.0.4 and SimNIBS 4.6.0 details: FLIRT endpoint shrinking and `[0.5, 2.0]` scale clamping, FNIRT topology step bounds and identity fast-path forwarding, PPD `grid-constant` corner bounds and non-finite Jacobian guards, TOPUP 3D single-volume support and `b0_threshold = 100.0`, GRE unmasked `b0` unwarping, EDDY z-axis translation and `ApplyLocationReference`, brain-mask 1-ring neighborhood scaling, and lazy stage-0 chained initialization in `rigid.py`/`legacy.py`.
+- Fixed lock scoping in `core/runtime.py` `numba_threads` and buffer recovery after submission failure in `core/io.py`.
+
+### Changed
+
+- Streamlined numerical kernel implementations and updated bilingual guides, benchmark records, and release documentation.
+
+[v0.6.0 release notes and upgrade guide](RELEASE_NOTES_v0.6.0.md).
+
 ## [0.5.0] - 2026-12-02
 
 ### Summary

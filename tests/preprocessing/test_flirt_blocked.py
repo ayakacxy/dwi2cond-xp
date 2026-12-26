@@ -1,4 +1,4 @@
-"""分块相关比的失败边界及线程预算恢复。"""
+"""Failure boundaries and thread-budget restoration for blocked correlation ratio."""
 
 import numpy as np
 import pytest
@@ -33,7 +33,7 @@ def test_blocked_evaluator_rejects_invalid_worker_budget(workers):
 
 
 def test_blocked_evaluator_restores_thread_budget_after_kernel_error(monkeypatch):
-    """内核失败向调用者传播，不能把局部预算留给后续阶段。"""
+    """Propagate kernel errors without leaking the local thread limit to later stages."""
     evaluator = _evaluator()
     before = get_num_threads()
 
@@ -63,7 +63,7 @@ def test_blocked_ordered_parallel_matches_scalar_entrypoint(monkeypatch):
 
 
 def test_blocked_negative_sampling_weights_match_serial_clamping():
-    """负采样权重与串行参考一致钳零，不贡献有效直方图质量。"""
+    """Clamp negative sampled weights to zero consistently with the serial reference."""
     reference = np.arange(8 ** 3, dtype=np.float32).reshape(8, 8, 8)
     reference_weight = np.ones_like(reference)
     moving_weight = -np.ones_like(reference)

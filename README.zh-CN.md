@@ -5,23 +5,19 @@
 面向 SimNIBS 4.6 的跨平台、无 FSL 依赖 DTI-电导率构建工具。
 
 [![Release](https://img.shields.io/github/v/release/ayakacxy/dwi2cond-xp?display_name=tag&sort=semver)](https://github.com/ayakacxy/dwi2cond-xp/releases/latest)
-![Linux](https://img.shields.io/badge/Linux-FCC624?logo=linux&logoColor=black)
-![macOS](https://img.shields.io/badge/macOS-000000?logo=apple&logoColor=white)
-![Windows](https://img.shields.io/badge/Windows-0078D6?logo=data:image/svg%2Bxml;base64,PHN2ZyB4bWxucz0iaHR0cDovL3d3dy53My5vcmcvMjAwMC9zdmciIHZpZXdCb3g9IjAgMCAxNCAxNCIgZmlsbD0id2hpdGUiPjxwYXRoIGQ9Ik0wIDJsNS44LS44djUuNUgwVjJ6bTYuNS0uOUwxNCAwdjYuN0g2LjVWMS4xek0wIDcuM2g1Ljh2NS41TDAgMTJWNy4zem02LjUgMEgxNFYxNGwtNy41LTEuMVY3LjN6Ii8%2BPC9zdmc%2B)
-[![v0.5.0 coverage: 100%](https://img.shields.io/badge/v0.5.0_coverage-100%25-brightgreen.svg)](#-验证概览)
 [![Python 3.11](https://img.shields.io/badge/python-3.11-3776AB.svg?logo=python&logoColor=white)](pyproject.toml)
 [![SimNIBS 4.6](https://img.shields.io/badge/SimNIBS-4.6.0-6D4AFF.svg)](docs/zh/USAGE.md)
 [![License: GPL-3.0-only](https://img.shields.io/badge/license-GPL--3.0--only-blue.svg)](LICENSE)
 
-[English](README.md) | [简体中文](README.zh-CN.md) · [文档](docs/zh/README.md) · [验证](docs/zh/VALIDATION.md) · [路线图](docs/zh/ROADMAP.md) · [更新记录](docs/zh/CHANGELOG.md)
+[English](README.md) | [简体中文](README.zh-CN.md) · [文档](docs/zh/README.md) · [性能报告](docs/zh/BENCHMARKS.md) · [验证](docs/zh/VALIDATION.md) · [版本说明](docs/zh/RELEASE_NOTES_v0.6.0.md)
 
-🧠 **DTI 拟合** · ⚡ **运行时无 FSL** · 🧭 **张量重定向** · ⚡ **各向异性 FEM** · 🖥️ **CPU / 可选 CUDA**
+🧠 **DTI 拟合** · ⚡ **运行时无 FSL（Numba CPU）** · 🧭 **张量重定向** · ⚡ **各向异性 FEM** · 🖥️ **可选 CUDA**
 
 </div>
 
 ## 📚 目录
 
-- [验证概览](#-验证概览)
+- [性能概览](#-性能概览)
 - [支持范围](#-支持范围)
 - [电导率模式](#-电导率模式)
 - [安装](#-安装)
@@ -36,20 +32,22 @@
 
 `dwi2cond-xp` 将单壳层扩散 MRI 转换为适用于 SimNIBS 4.6 的各向异性电导率张量，并提供对应的 FEM 与先导场接口。支持原始 DWI、已预处理 DWI 和已拟合张量三种入口，全程在 Python 中运行，无需安装 FSL。
 
-默认使用 CPU 计算；可选 CUDA 后端用于加速非线性配准的 Hessian 装配和主方向保持（PPD）张量重定向。下文介绍安装方式与常用命令，完整命令请参考[使用说明](docs/zh/USAGE.md)。
+默认后端基于纯 Python 与 Numba 实现，原生支持 Linux、macOS 和 Windows，采用 `float32` 体积存储与严格 IEEE-754 `float64` 计算（`fastmath=False`）。在 NVIDIA 显卡环境下可选启用 CUDA，加速非线性 FNIRT 配准和主方向保持（PPD）张量重定向。下文介绍安装方式与常用命令，完整命令请参考[使用说明](docs/zh/USAGE.md)。
 
-## ⚡ 验证概览
+## ⚡ 性能概览
 
-在 Linux（Intel Xeon Gold 6230，8 个 CPU 核心，NVIDIA RTX 2080 Ti）上的热缓存端到端单次实测结果：
+在 Linux（Intel Xeon Gold 6230、8 个物理 CPU 核心、NVIDIA RTX 2080 Ti、热 JIT 缓存）上，运行同一组 HCP 单壳层端到端流程（`145×174×145×108` DWI 含梯度偏差校正、`nomoco` 预处理、非线性 T1 配准至 `260×311×260` T1、QA 及 `m2m` 张量发布，关闭 FEM），实测对比如下：
 
-| 后端 | 总耗时 | 主机内存峰值（RSS） | GPU 显存分配峰值 |
-| --- | ---: | ---: | ---: |
-| CPU | **205.45 秒** | **6.50 GiB** | — |
-| CUDA | **163.34 秒** | **6.72 GiB** | **8.83 GiB** |
+| 版本与后端 | 端到端耗时 | 相对 v0.4.0 / v0.5.0 | 相对 FSL | 主机 RSS 峰值 | GPU 显存峰值 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| **v0.6.0 CPU** | **120.42 秒** | **1.71×**（-41.4%） | **10.71×** | **5.78 GiB** | — |
+| **v0.6.0 CUDA** | **117.27 秒** | **1.39×**（-28.2%） | **11.00×** | **6.01 GiB** | **0.96 GiB**（-89.2%） |
+| v0.4.0 / v0.5.0 CPU | 205.45 秒 | 1.00× | 6.28× | 6.50 GiB | — |
+| v0.4.0 / v0.5.0 CUDA | 163.34 秒 | 1.00× | 7.90× | 6.72 GiB | 8.83 GiB |
+| v0.3.0 CPU | 564.41 秒 | — | 2.29× | 25.47 GiB | — |
+| SimNIBS 4.6 / FSL 6.0.4 | 1290.07 秒 | — | 1.00× | 3.79 GiB | — |
 
-上述实测基于一组 HCP 单壳层数据，执行梯度偏差校正、`nomoco` 预处理、非线性 T1 配准、质控（QA）以及写入 `m2m` 目录（不含 FEM 求解）。完整的测试条件、分阶段耗时以及与 FSL 6.0.4 和 v0.3.0 的对比见[性能报告](docs/zh/BENCHMARKS.md)。
-
-版本发布测试通过 **960 项测试**（无跳过），覆盖 15,364 条语句，**语句覆盖率 100%**；跨平台 CI 覆盖 Linux、macOS 和 Windows。详细结果见[验证记录](docs/zh/VALIDATION.md)。
+在 `v0.6.0` 中，默认 CPU 后端比 `v0.4.0`/`v0.5.0` CUDA 快 43 秒，全程单进程执行并将峰值主机内存降至 `5.78 GiB`；可选 CUDA 后端在 GPU 显存内直接完成 FNIRT Hessian 装配、对角 PCG 求解与融合 PPD，将峰值显存由 `8.83 GiB` 降至 `0.96 GiB`（降低 89.2%）。完整分阶段耗时、算子对比和 FSL 数值精度见[性能报告](docs/zh/BENCHMARKS.md)和[v0.6.0 发布说明](docs/zh/RELEASE_NOTES_v0.6.0.md)。
 
 ## 🧭 支持范围
 
@@ -170,12 +168,12 @@ SimNIBS 上游实现细节可参考官方 [dwi2cond 文档](https://simnibs.gith
 
 ## 🐍 安装
 
-本工具基于 Python 3.11。在已有的 SimNIBS 4.6.0 环境中，可从 [v0.5.0 发布页](https://github.com/ayakacxy/dwi2cond-xp/releases/tag/v0.5.0)下载 wheel，并在不改动原有依赖的前提下安装：
+本工具基于 Python 3.11。在已有的 SimNIBS 4.6.0 环境中，可从 [v0.6.0 发布页](https://github.com/ayakacxy/dwi2cond-xp/releases/tag/v0.6.0)下载 wheel，并在不改动原有依赖的前提下安装：
 
 ```bash
 conda activate simnibs
 python -c "import simnibs; assert simnibs.__version__ == '4.6.0'"
-python -m pip install --no-deps dwi2cond_xp-0.5.0-py3-none-any.whl
+python -m pip install --no-deps dwi2cond_xp-0.6.0-py3-none-any.whl
 dwi2cond-xp --help
 ```
 
@@ -269,7 +267,7 @@ dwi2cond-xp compare-fields \
 
 自动化测试覆盖图像方向、梯度处理、两轮 WLS 拟合、GRE/TOPUP/EDDY 预处理、仿射与 FNIRT 配准、PPD 重定向、电导率映射及 SimNIBS 集成，包含与真实 FSL 6.0.4 和 SimNIBS 4.6.0 的合成数据对照。
 
-在完整流程的 CPU/CUDA 对照中，64 项数值输出里有 61 项逐字节一致；脑内张量相对 L2 误差为 `1.8693e-9`，非退化各向异性体素的主特征向量（`V1`）轴向夹角 P99 为 `1.2074e-6` 度。完整指标和测试条件见[验证记录](docs/zh/VALIDATION.md)。
+在 `v0.6.0` 中，回归测试套件通过 **920 项测试**（未配置 FSL/SimNIBS 环境时跳过 `46` 项可选外部工具对照），核心数值算子与解析解或参考 `float64` 实现的一致性达到 `~1e-15`。在 HCP 108 卷端到端流程与 FSL 6.0.4 的对照中，原空间脑掩膜 Dice 达到 `0.9962`，`FA2T1.mat` 线性最大差收紧至 `1.065e-3`（平移差 `0.149 mm`），最终 T1 空间张量 P99 误差为 `6.975e-6`；CPU 与 CUDA 的原空间产物差异为 `0.0`，最终有效掩膜 Dice 为 `0.999997`，形变场差异中位数为 `0.0049 mm`。完整指标和测试条件见[验证记录](docs/zh/VALIDATION.md)。
 
 真实数据验证基于私有 WU-Minn HCP 数据。本仓库仅包含上述两张渲染后的对比图，不分发原始影像或被试衍生数据；数据获取须遵守 [WU-Minn HCP 使用条款](https://hcp-db.humanconnectome.org/study/hcp-young-adult/document/wu-minn-hcp-consortium-open-access-data-use-terms)。
 
@@ -283,7 +281,7 @@ dwi2cond-xp compare-fields \
 - [命令示例](docs/zh/USAGE.md)与[输入要求](docs/zh/INPUTS.md)
 - [算法说明](docs/zh/METHODS.md)与[电导率公式](docs/zh/CONDUCTIVITY.md)
 - [验证记录](docs/zh/VALIDATION.md)、[性能报告](docs/zh/BENCHMARKS.md)与[复现说明](docs/zh/REPRODUCIBILITY.md)
-- [版本说明](docs/zh/archive/RELEASE_NOTES_v0.4.0.md)与[更新记录](docs/zh/CHANGELOG.md)
+- [v0.6.0 版本说明](docs/zh/RELEASE_NOTES_v0.6.0.md)与[更新记录](docs/zh/CHANGELOG.md)
 - [贡献指南](docs/zh/COMMUNITY.md)、[使用支持](docs/zh/COMMUNITY.md)、[安全政策](docs/zh/COMMUNITY.md)与[社区行为准则](docs/zh/COMMUNITY.md)
 - [第三方说明](docs/zh/THIRD_PARTY_NOTICES.md)
 

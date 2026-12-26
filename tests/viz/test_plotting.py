@@ -47,6 +47,7 @@ def _make_plot_inputs(tmp_path: Path) -> tuple[dict[str, Path], Path, Path]:
     return fields, anatomy_file, mask_file
 
 
+@pytest.mark.slow
 def test_components_export_3x4_and_panels(tmp_path: Path) -> None:
     fields, anatomy, mask = _make_plot_inputs(tmp_path)
     output = tmp_path / "components.png"
@@ -163,6 +164,7 @@ def test_magnitude_rejects_bad_field_data(tmp_path: Path, kind: str, message: st
         plot_field_comparison(fields, anatomy, mask, tmp_path / "out.png", view="magnitude")
 
 
+@pytest.mark.slow
 def test_explicit_plot_scales_and_custom_panel_directories(tmp_path: Path) -> None:
     fields, anatomy, mask = _make_plot_inputs(tmp_path)
     magnitude = plot_field_comparison(

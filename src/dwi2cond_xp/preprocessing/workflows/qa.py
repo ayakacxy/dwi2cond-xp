@@ -57,7 +57,7 @@ def _load_finite(path: Path, *, ndim: int | None = None) -> tuple[nib.Nifti1Imag
     if ndim is not None and len(image.shape) != ndim:
         raise ValueError(f"{path} must be {ndim}D")
     values = np.asarray(image.dataobj)
-    # NIfTI 代理提供连续存储；分块检查避免与整幅图同大小的布尔临时数组。
+    # NIfTI proxies expose sequential storage; chunk checks avoid full-volume boolean temporaries.
     flat = values.ravel(order="K")
     for start in range(0, flat.size, 1_048_576):
         if not np.all(np.isfinite(flat[start:start + 1_048_576])):
@@ -137,7 +137,7 @@ def _mean_artifacts(
     b0_mean = np.zeros(image.shape[:3], dtype=np.float64, order="F")
     diffusion_mean = np.zeros_like(b0_mean)
     if streaming:
-        # 无缩放 F 序数据按卷顺序解码，完整检查每卷，保留各组原累加顺序。
+        # Decode unscaled Fortran-order data volume by volume while validating every voxel.
         b0_set = set(b0_indices.tolist())
         volume_bytes = int(np.prod(image.shape[:3])) * proxy.dtype.itemsize
         buffer = bytearray(volume_bytes)
@@ -153,7 +153,7 @@ def _mean_artifacts(
                     raise ValueError(f"{path} contains NaN or Inf")
                 mean = b0_mean if index in b0_set else diffusion_mean
                 np.add(mean, volume, out=mean)
-            # 消费尾部以检查 gzip CRC 和截断；有界缓冲也支持拼接成员。
+            # Drain trailing bytes to validate gzip CRC/truncation with bounded memory.
             while stream.read(8 * 1024 * 1024):
                 pass
     else:
@@ -348,7 +348,7 @@ def build_pipeline_qa(
         raise ValueError("QA requires at least one b0 and one diffusion volume")
     original_bvecs = _load_bvecs(inputs.original_bvecs, bvals.size)
 
-    # 只预载原流程会消费的成对输入，保留单项 overlay 忽略及 raw 配对拒绝。
+    # Preload only paired inputs consumed downstream; preserve single-overlay ignore and raw rejection.
     overlay_paths = (
         (inputs.t1, inputs.registered_fa)
         if inputs.t1 is not None and inputs.registered_fa is not None
@@ -359,7 +359,7 @@ def build_pipeline_qa(
         if inputs.raw_registered_fa is not None and inputs.raw_registered_sse is not None
         else ()
     )
-    # 独立核心图像可并行读取；同一 QA 内重复引用的 FA/掩膜只解码一次。
+    # Read independent core images in parallel; decode repeated FA/mask references only once.
     core_paths = tuple(dict.fromkeys(
         Path(path).resolve() for path in (
             inputs.brain_mask, inputs.fa, inputs.tensor, inputs.valid_mask,
@@ -431,14 +431,44 @@ def build_pipeline_qa(
         progress("core_inputs", 1, 8)
 
     dwi_artifacts: dict[str, object] = {}
+    both_dwi = inputs.raw_dwi is not None and inputs.corrected_dwi is not None
+    raw_res = None
+    corr_res = None
+    if both_dwi and workers >= 2:
+        sub_workers = max(1, workers // 2)
+        with ThreadPoolExecutor(max_workers=2) as dwi_executor:
+            raw_fut = dwi_executor.submit(
+                _mean_artifacts,
+                inputs.raw_dwi,
+                b0_indices,
+                diffusion_indices,
+                output,
+                "raw",
+                workers=sub_workers,
+            )
+            corr_fut = dwi_executor.submit(
+                _mean_artifacts,
+                inputs.corrected_dwi,
+                b0_indices,
+                diffusion_indices,
+                output,
+                "corrected",
+                workers=sub_workers,
+            )
+            raw_res = raw_fut.result()
+            corr_res = corr_fut.result()
     if inputs.raw_dwi is not None:
-        raw_artifacts, _raw_b0, raw_mean, raw_dwi_image = _mean_artifacts(
-            inputs.raw_dwi,
-            b0_indices,
-            diffusion_indices,
-            output,
-            "raw",
-            workers=workers,
+        raw_artifacts, _raw_b0, raw_mean, raw_dwi_image = (
+            raw_res
+            if raw_res is not None
+            else _mean_artifacts(
+                inputs.raw_dwi,
+                b0_indices,
+                diffusion_indices,
+                output,
+                "raw",
+                workers=workers,
+            )
         )
         if raw_dwi_mask.shape != raw_mean.shape or not np.allclose(
             raw_dwi_mask_image.affine,
@@ -457,7 +487,9 @@ def build_pipeline_qa(
         progress("raw_dwi", 2, 8)
     if inputs.corrected_dwi is not None:
         corrected_artifacts, _corrected_b0, corrected_mean, corrected_dwi_image = (
-            _mean_artifacts(
+            corr_res
+            if corr_res is not None
+            else _mean_artifacts(
                 inputs.corrected_dwi,
                 b0_indices,
                 diffusion_indices,

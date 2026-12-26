@@ -2,23 +2,55 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+import json
 from pathlib import Path
 import time
 
 import nibabel as nib
 import numpy as np
+from numba import njit, prange
 from scipy.ndimage import affine_transform
 
+from dwi2cond_xp.core.runtime import numba_threads
 from dwi2cond_xp.core.tensor import (
+    _apply_tensor_rotation_6x6_f32_inplace,
+    _tensor_rotation_matrix_6x6,
     matrix_to_tensor6,
     polar_rotation,
     reorient_affine_tensor,
     tensor6_to_matrix,
 )
 from dwi2cond_xp.core.transforms import world_matrix_to_fsl
+
+
+@njit(cache=True, nogil=True, parallel=True, fastmath=False)
+def _sample_source_mask_vecreg_kernel(
+    source_mask: np.ndarray,
+    output_to_input: np.ndarray,
+    target_shape: tuple[int, int, int],
+) -> np.ndarray:
+    """Evaluate FSL vecreg nearest-neighbor source support without allocating index grids."""
+
+    nx, ny, nz = target_shape
+    sx, sy, sz = source_mask.shape
+    a00, a01, a02, a03 = output_to_input[0, 0], output_to_input[0, 1], output_to_input[0, 2], output_to_input[0, 3]
+    a10, a11, a12, a13 = output_to_input[1, 0], output_to_input[1, 1], output_to_input[1, 2], output_to_input[1, 3]
+    a20, a21, a22, a23 = output_to_input[2, 0], output_to_input[2, 1], output_to_input[2, 2], output_to_input[2, 3]
+    out = np.zeros((nx, ny, nz), dtype=np.bool_)
+    for x in prange(nx):
+        for y in range(ny):
+            for z in range(nz):
+                cx = a00 * x + a01 * y + a02 * z + a03
+                cy = a10 * x + a11 * y + a12 * z + a13
+                cz = a20 * x + a21 * y + a22 * z + a23
+                ix = int(np.floor(cx + 0.5)) if cx > 0.0 else int(np.ceil(cx - 0.5))
+                iy = int(np.floor(cy + 0.5)) if cy > 0.0 else int(np.ceil(cy - 0.5))
+                iz = int(np.floor(cz + 0.5)) if cz > 0.0 else int(np.ceil(cz - 0.5))
+                if 0 <= ix < sx and 0 <= iy < sy and 0 <= iz < sz:
+                    out[x, y, z] = source_mask[ix, iy, iz]
+    return out
 
 
 def register_tensor_affine(
@@ -116,21 +148,12 @@ def register_tensor_affine(
         if source_mask is None:
             return None
         if source_mask_mode == "fsl-vecreg":
-            grid = np.indices(target_shape, dtype=np.float64).reshape(3, -1)
-            coordinates = (
-                output_to_input[:3, :3] @ grid + output_to_input[:3, 3, None]
-            )
-            indices = np.where(
-                coordinates > 0.0,
-                np.floor(coordinates + 0.5),
-                np.ceil(coordinates - 0.5),
-            ).astype(np.int64)
-            valid = np.all(indices >= 0, axis=0) & np.all(
-                indices < np.asarray(source_mask.shape)[:, None], axis=0
-            )
-            sampled_mask = np.zeros(indices.shape[1], dtype=bool)
-            sampled_mask[valid] = source_mask[tuple(indices[:, valid])]
-            return sampled_mask.reshape(target_shape)
+            with numba_threads(workers):
+                return _sample_source_mask_vecreg_kernel(
+                    np.ascontiguousarray(source_mask, dtype=np.bool_),
+                    np.ascontiguousarray(output_to_input, dtype=np.float64),
+                    target_shape,
+                )
         return affine_transform(
             source_mask.astype(np.uint8),
             output_to_input[:3, :3],
@@ -184,19 +207,17 @@ def register_tensor_affine(
         raise ValueError("reorientation_transform must be a finite 4x4 matrix")
     rotation = polar_rotation(orientation_transform[:3, :3])
     if not np.allclose(rotation, np.eye(3), rtol=0, atol=1e-12):
-        # Whole-head 3x3 expansion needs several GiB; z-blocking bounds memory use.
-        rotation32 = rotation.astype(np.float32)
-        for z0 in range(0, target_shape[2], 8):
-            z1 = min(z0 + 8, target_shape[2])
-            matrices = tensor6_to_matrix(sampled[:, :, z0:z1])
-            rotated = np.einsum(
-                "ij,...jk,lk->...il",
-                rotation32,
-                matrices,
-                rotation32,
-                optimize=True,
+        # Rotate nonzero voxels in place via parallel float64 6x6 registers.
+        rot6 = _tensor_rotation_matrix_6x6(rotation)
+        mask_arg = (
+            np.ascontiguousarray(sampled_source_mask, dtype=np.bool_)
+            if sampled_source_mask is not None
+            else np.empty((1, 1, 1), dtype=np.bool_)
+        )
+        with numba_threads(workers):
+            _apply_tensor_rotation_6x6_f32_inplace(
+                sampled, rot6, mask_arg, sampled_source_mask is not None
             )
-            sampled[:, :, z0:z1] = matrix_to_tensor6(rotated)
     reoriented_at = time.perf_counter()
     if progress is not None:
         progress(7, 8)
@@ -236,6 +257,8 @@ def register_tensor_affine(
     valid_image = nib.Nifti1Image(
         valid.astype(np.uint8), reference_img.affine, valid_header
     )
+    valid_image.set_qform(reference_img.get_qform(), int(reference_img.header["qform_code"]))
+    valid_image.set_sform(reference_img.get_sform(), int(reference_img.header["sform_code"]))
 
     def timed_save(image: nib.spatialimages.SpatialImage, path: Path) -> float:
         write_started = time.perf_counter()

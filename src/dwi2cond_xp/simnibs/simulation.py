@@ -216,7 +216,7 @@ def build_tdcs_session(
     session.tissues_in_niftis = list(volume_tissues)
     session.fields = fields
     session.eeg_cap = input_contract["eeg_cap"]
-    # 即使没有张量，也提前核验模式名称，避免标量运行接受无效设置。
+    # Validate mode names even without a tensor so scalar runs reject invalid settings.
     fsl_tensor_basis(np.eye(4), basis_mode=basis_mode)
     if eigensystem_mode not in {"stable", "simnibs46-literal"}:
         raise ValueError("eigensystem_mode must be stable or simnibs46-literal")
@@ -270,7 +270,7 @@ def _json_safe(value: Any) -> Any:
 
 
 def _rebase_path_strings(value: Any, source: Path, destination: Path) -> Any:
-    """将 attempt 目录中的路径重写为正式发布目录。"""
+    """Rewrite attempt directory paths to the final published directory."""
 
     if isinstance(value, dict):
         return {

@@ -18,7 +18,7 @@ def test_ppd_batches_preserve_halo_jacobians_and_full_grid_qa(monkeypatch, jacob
     tensor[-1, ..., 0] = np.nan
     reference_mask = np.zeros(shape, dtype=bool)
     reference_mask[2:6] = True
-    # 强制跨越多个分块，包含全局边界与内部 halo。
+    # Force traversal across multiple chunks, including global boundaries and interior halos.
     monkeypatch.setattr(nonlinear, "_PPD_BATCH_VOXELS", 112)
     arguments = dict(reference_mask=reference_mask, jacobian_mode=jacobian_mode)
     serial = nonlinear.resample_tensor_ppd_fsl(
@@ -31,9 +31,11 @@ def test_ppd_batches_preserve_halo_jacobians_and_full_grid_qa(monkeypatch, jacob
         np.testing.assert_array_equal(getattr(serial, name), getattr(parallel, name))
     physical = nonlinear.fsl_warp_jacobians(warp, voxel_sizes=np.array([1.2, 0.8, 1.6]))
     ppd = physical if jacobian_mode == "physical" else nonlinear.fsl_warp_jacobians(warp)
-    np.testing.assert_array_equal(parallel.backward_jacobian, ppd[0])
-    np.testing.assert_array_equal(parallel.forward_jacobian, ppd[1])
-    np.testing.assert_array_equal(parallel.backward_jacobian_determinant, physical[2])
+    np.testing.assert_allclose(parallel.backward_jacobian, ppd[0], rtol=1e-7, atol=1e-8)
+    np.testing.assert_allclose(parallel.forward_jacobian, ppd[1], rtol=1e-7, atol=1e-8)
+    np.testing.assert_allclose(
+        parallel.backward_jacobian_determinant, physical[2], rtol=1e-7, atol=1e-8
+    )
     np.testing.assert_array_equal(parallel.fold_mask, physical[3])
     np.testing.assert_array_equal(parallel.near_singular_mask, physical[4])
     assert np.any(parallel.fold_mask & ~reference_mask)

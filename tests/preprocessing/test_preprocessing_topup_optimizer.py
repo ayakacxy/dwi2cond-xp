@@ -200,7 +200,7 @@ def test_sparse_pcg_progress_polls_a_running_kernel(monkeypatch) -> None:
         assert timeout == 0.1
         assert started.wait(timeout=2.0)
         waits += 1
-        # 至少保留一轮运行中的进度采样，随后立即唤醒等待者。
+        # Allow at least one in-flight progress sample before immediately waking waiters.
         if waits > 1:
             release.set()
             from concurrent.futures import wait

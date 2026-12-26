@@ -15,6 +15,7 @@ import numpy as np
 
 from .affine import register_tensor_affine
 from dwi2cond_xp.core.io import NiftiWriter, save_nifti
+from dwi2cond_xp.core.runtime import numba_threads, shared_numba_threads
 from .flirt_pyramid import build_flirt_pyramid
 from .flirt import FlirtRegistrationResult, register_flirt_affine
 from dwi2cond_xp.core.image_ops import (
@@ -84,6 +85,8 @@ def _build_charm_t1_inputs(
     t1_file: str | Path,
     labeling_file: str | Path,
     bias_corrected_file: str | Path,
+    *,
+    workers: int = 1,
 ) -> _CharmT1Inputs:
     """Reproduce T1 brain, reference-weight, and brain-edge QA construction in memory."""
 
@@ -107,9 +110,10 @@ def _build_charm_t1_inputs(
     t1_values = np.asarray(t1.dataobj, dtype=np.float32)
     if not np.all(np.isfinite(t1_values)):
         raise ValueError("T1 contains NaN or Inf")
-    reference_weight = gaussian_smooth(
-        binarize_positive(t1_values), 1.0, voxel_sizes
-    )
+    with numba_threads(workers):
+        reference_weight = gaussian_smooth(
+            binarize_positive(t1_values), 1.0, voxel_sizes
+        )
     return _CharmT1Inputs(
         t1=t1,
         corrected=corrected,
@@ -192,7 +196,7 @@ def _same_prepared_geometry(
     first: nib.spatialimages.SpatialImage,
     second: nib.spatialimages.SpatialImage,
 ) -> bool:
-    """复用前逐值比较活动 affine 与采样尺寸，不放宽网格误差。"""
+    """Compare active affine matrices and voxel sizes strictly before reusing pyramids."""
 
     return (
         first.shape == second.shape
@@ -274,6 +278,7 @@ def _resample_qa_images(
             reference_affine,
             qa_world,
             interpolation="linear",
+            linear_extrapolation="extraslice",
         )
 
     with ThreadPoolExecutor(max_workers=2 if sse is not None else 1) as executor:
@@ -314,15 +319,17 @@ def _run_t1_registration_nifti_impl(
     output = Path(output_directory)
     output.mkdir(parents=True, exist_ok=True)
     started = time.perf_counter()
-    prepared = prepare_charm_t1_inputs(
-        t1_file, labeling_file, bias_corrected_file, output, _writer=_writer,
+    t1_inputs = _build_charm_t1_inputs(
+        t1_file, labeling_file, bias_corrected_file, workers=workers
     )
+    prepared = _write_charm_t1_inputs(t1_inputs, output, writer=_writer)
     prepared_at = time.perf_counter()
     if progress is not None:
         progress("prepare_t1", 1, 1)
 
-    reference_image, reference = _load_finite_3d(prepared["t1_brain"], "T1 brain")
-    _, reference_weight = _load_finite_3d(prepared["reference_weight"], "T1 weight")
+    reference_image = t1_inputs.corrected
+    reference = np.asarray(t1_inputs.t1_brain, dtype=np.float32)
+    reference_weight = np.asarray(t1_inputs.reference_weight, dtype=np.float32)
     moving_image, moving = _load_finite_3d(fa_file, "DTI FA")
     estimate_arguments = (
         reference_image,
@@ -347,7 +354,7 @@ def _run_t1_registration_nifti_impl(
         )
         qa_registration = primary
     else:
-        # 此闭包只服务相同输入的主配准和 QA 配准，共享只读金字塔。
+        # Shared strictly by the primary and QA registrations on identical inputs.
         pyramid_lock = Lock()
         shared_pyramid = None
 
@@ -358,25 +365,84 @@ def _run_t1_registration_nifti_impl(
                     shared_pyramid = build_flirt_pyramid(*args, **kwargs)
                 return shared_pyramid
 
-        with ThreadPoolExecutor(max_workers=2) as registration_executor:
-            primary_future = registration_executor.submit(
-                _estimate,
+        from numba import threading_layer
+
+        use_concurrent = False
+        if workers >= 2:
+            try:
+                use_concurrent = threading_layer() in ("tbb", "omp")
+            except ValueError:
+                # Threading layer is not initialized yet; build pyramid first.
+                shared_builder(
+                    reference,
+                    moving,
+                    reference_weight,
+                    np.ones_like(moving, dtype=np.float32),
+                    fsl_voxel_to_scaled_mm(
+                        reference.shape,
+                        reference_image.affine,
+                        reference_image.header.get_zooms()[:3],
+                    ),
+                    fsl_voxel_to_scaled_mm(
+                        moving.shape,
+                        moving_image.affine,
+                        moving_image.header.get_zooms()[:3],
+                    ),
+                )
+                try:
+                    use_concurrent = threading_layer() in ("tbb", "omp")
+                except ValueError:
+                    use_concurrent = False
+        if use_concurrent:
+            # Share one pinned thread-safe Numba pool so 12-DOF and 6-DOF overlap
+            # Python/Brent overhead without mutating global thread counts.
+            with shared_numba_threads(workers):
+                with ThreadPoolExecutor(max_workers=2) as reg_executor:
+                    primary_fut = reg_executor.submit(
+                        _estimate,
+                        *estimate_arguments,
+                        degrees_of_freedom=12,
+                        workers=workers,
+                        progress=(
+                            None
+                            if progress is None
+                            else lambda stage, done, total: progress(
+                                f"primary_{stage}", done, total
+                            )
+                        ),
+                        _pyramid_builder=shared_builder,
+                    )
+                    qa_fut = reg_executor.submit(
+                        _estimate,
+                        *estimate_arguments,
+                        degrees_of_freedom=6,
+                        workers=workers,
+                        progress=None,
+                        _pyramid_builder=shared_builder,
+                    )
+                    primary = primary_fut.result()
+                    qa_registration = qa_fut.result()
+        else:
+            primary = _estimate(
                 *estimate_arguments,
                 degrees_of_freedom=12,
                 workers=workers,
-                progress=None,
+                progress=(
+                    None
+                    if progress is None
+                    else lambda stage, done, total: progress(
+                        f"primary_{stage}", done, total
+                    )
+                ),
                 _pyramid_builder=shared_builder,
             )
-            qa_future = registration_executor.submit(
-                _estimate,
+            qa_registration = _estimate(
                 *estimate_arguments,
                 degrees_of_freedom=6,
                 workers=workers,
                 progress=None,
                 _pyramid_builder=shared_builder,
             )
-            primary = primary_future.result()
-            qa_registration = qa_future.result()
         if progress is not None:
             progress("primary_complete", 1, 1)
             progress("qa_registration_complete", 1, 1)
@@ -422,6 +488,7 @@ def _run_t1_registration_nifti_impl(
             valid,
             requested=("FA", "V1"),
             return_eigenvalue_range=True,
+            workers=workers,
         )
         decomposed_at = time.perf_counter()
         with ThreadPoolExecutor(max_workers=2) as output_executor:
@@ -483,7 +550,7 @@ def _run_t1_registration_nifti_impl(
     if progress is not None and register_tensor_output:
         progress("tensor", 1, 1)
 
-    brain_mask = np.asarray(nib.load(str(prepared["brain_mask"])).dataobj) > 0
+    brain_mask = t1_inputs.brain_mask > 0
     registered_fa[~brain_mask] = 0.0
     qa_outputs = [
         (
@@ -559,7 +626,7 @@ def _run_t1_registration_nifti_impl(
         )
         np.savetxt(output / "FA2T1_raw_QA.mat", raw_registration.matrix, fmt="%.10g")
         if reuse_registration:
-            # 原始 QA 的两个输入与网格均相同；保留独立输出和后续掩膜操作。
+            # Both raw QA inputs share the grid while keeping independent outputs and masks.
             raw_registered_fa = registered_fa.copy()
             raw_registered_sse = registered_sse.copy()
         else:

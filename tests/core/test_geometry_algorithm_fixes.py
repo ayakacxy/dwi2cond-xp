@@ -1,4 +1,4 @@
-"""审计反例及独立的坐标、分辨率和张量物理不变量。"""
+"""Audit counterexamples and independent coordinate, spacing, and tensor invariants."""
 
 import itertools
 import os
@@ -235,12 +235,12 @@ def test_two_mm_coefficient_and_dense_warp_ppd_are_equivalent(tmp_path):
     nib.save(nib.Nifti1Image(coefficients, None, header), coefficient_file)
     subprocess.run([str(FSL_CONVERTWARP), f"--ref={reference}", f"--warp1={coefficient_file}", f"--out={dense_file}", "--relout"], check=True, capture_output=True, env=_fsl_environment())
     dense = np.asarray(nib.load(dense_file).dataobj)
-    # convertwarp 的输出省略 qform/sform；把已指定的 reference 网格显式写回。
+    # convertwarp omits qform/sform; explicitly restore the specified reference grid header.
     _write(dense_file, dense, affine)
     expansion = expand_fnirt_coefficients(coefficients, shape, affine, np.eye(4), knot_spacing=spacing)
     expanded_dense_file = tmp_path / "expanded_dense.nii.gz"
     _write(expanded_dense_file, expansion.displacement, affine)
-    # convertwarp 先用 float32 存 absolute-mm 再减坐标，误差由网格最大毫米坐标限定。
+    # convertwarp stores absolute mm as float32 before subtracting coordinates.
     absolute_mm_rounding = np.finfo(np.float32).eps * 2 * (max(shape) - 1)
     np.testing.assert_allclose(expansion.displacement, dense, rtol=0, atol=absolute_mm_rounding)
     for kind, warp_file in (("coefficients", coefficient_file), ("displacement", dense_file)):
@@ -254,7 +254,7 @@ def test_two_mm_coefficient_and_dense_warp_ppd_are_equivalent(tmp_path):
     for mode in ("physical", "simnibs46-literal"):
         dense_output = np.asarray(nib.load(tmp_path / f"displacement_{mode}.nii.gz").dataobj)
         coefficient_output = np.asarray(nib.load(tmp_path / f"coefficients_{mode}.nii.gz").dataobj)
-        # 相同 float32 位移应逐位相同；另用 convertwarp 独立展开核对内部支持。
+        # Identical float32 displacements match bitwise; verify internal support via convertwarp.
         register_tensor_nonlinear_nifti(source, reference, expanded_dense_file, tmp_path / f"expanded_{mode}.nii.gz", jacobian_mode=mode)
         expanded_output = np.asarray(nib.load(tmp_path / f"expanded_{mode}.nii.gz").dataobj)
         np.testing.assert_array_equal(coefficient_output, expanded_output)

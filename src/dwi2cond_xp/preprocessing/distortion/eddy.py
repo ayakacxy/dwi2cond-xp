@@ -8,6 +8,7 @@ import json
 from pathlib import Path
 from time import perf_counter
 
+import nibabel as nib
 import numpy as np
 from numba import njit, prange
 
@@ -17,9 +18,8 @@ from dwi2cond_xp.core.orientation import (
     write_fsl_reoriented,
 )
 from dwi2cond_xp.core.runtime import (
-    configure_numba_worker as _configure_numba_worker,
     create_numba_executor as _create_numba_executor,
-    set_available_numba_threads,
+    numba_threads,
     shutdown_numba_executor as _shutdown_numba_executor,
 )
 from dwi2cond_xp.dti.gradients import _is_single_fsl_shell, load_gradients
@@ -128,47 +128,54 @@ class EddyRunResult:
     dwi_registration: EddyDwiRegistrationResult
 
 
-@njit(cache=True, nogil=True)
+@njit(cache=True, nogil=True, parallel=True, fastmath=False)
 def _eddy_normal_equations_fsl_order(
     derivatives: np.ndarray, residual: np.ndarray, mask: np.ndarray
 ) -> tuple[np.ndarray, np.ndarray, float, int]:
-    """Accumulate FSL ``make_XtX``/``make_Xty`` in x-fastest image order."""
+    """Single-pass voxel-major parallel normal equations (XtX, Xty) in float64."""
 
-    parameter_count = derivatives.shape[3]
-    xtx = np.zeros((parameter_count, parameter_count), dtype=np.float64)
-    xty = np.zeros(parameter_count, dtype=np.float64)
+    nx, ny, nz, p = derivatives.shape
+    slice_xtx = np.zeros((nz, p, p), dtype=np.float64)
+    slice_xty = np.zeros((nz, p), dtype=np.float64)
+    slice_err = np.zeros(nz, dtype=np.float64)
+    slice_cnt = np.zeros(nz, dtype=np.int64)
+    for z in prange(nz):
+        local_xtx = np.zeros((p, p), dtype=np.float64)
+        local_xty = np.zeros(p, dtype=np.float64)
+        local_err = 0.0
+        local_cnt = 0
+        row_vec = np.empty(p, dtype=np.float64)
+        for y in range(ny):
+            for x in range(nx):
+                if mask[x, y, z] != 0:
+                    r = float(residual[x, y, z])
+                    local_err += r * r
+                    local_cnt += 1
+                    for i in range(p):
+                        row_vec[i] = float(derivatives[x, y, z, i])
+                    for i in range(p):
+                        di = row_vec[i]
+                        local_xty[i] += di * r
+                        for j in range(i, p):
+                            local_xtx[i, j] += di * row_vec[j]
+        slice_xtx[z] = local_xtx
+        slice_xty[z] = local_xty
+        slice_err[z] = local_err
+        slice_cnt[z] = local_cnt
+    xtx = np.zeros((p, p), dtype=np.float64)
+    xty = np.zeros(p, dtype=np.float64)
     squared_error = 0.0
     valid_count = 0
-    for row in range(parameter_count):
-        for column in range(row, parameter_count):
-            value = 0.0
-            for z in range(derivatives.shape[2]):
-                for y in range(derivatives.shape[1]):
-                    for x in range(derivatives.shape[0]):
-                        if mask[x, y, z] != 0:
-                            product = np.float32(
-                                derivatives[x, y, z, row] * derivatives[x, y, z, column]
-                            )
-                            value += float(product)
-            xtx[row, column] = value
-            xtx[column, row] = value
-        value = 0.0
-        for z in range(derivatives.shape[2]):
-            for y in range(derivatives.shape[1]):
-                for x in range(derivatives.shape[0]):
-                    if mask[x, y, z] != 0:
-                        product = np.float32(
-                            derivatives[x, y, z, row] * residual[x, y, z]
-                        )
-                        value += float(product)
-        xty[row] = value
-    for z in range(residual.shape[2]):
-        for y in range(residual.shape[1]):
-            for x in range(residual.shape[0]):
-                if mask[x, y, z] != 0:
-                    value = np.float32(residual[x, y, z] * mask[x, y, z])
-                    squared_error += float(np.float32(value * value))
-                    valid_count += 1
+    for z in range(nz):
+        squared_error += slice_err[z]
+        valid_count += slice_cnt[z]
+        for i in range(p):
+            xty[i] += slice_xty[z, i]
+            for j in range(i, p):
+                xtx[i, j] += slice_xtx[z, i, j]
+    for i in range(p):
+        for j in range(i + 1, p):
+            xtx[j, i] = xtx[i, j]
     return xtx, xty, squared_error, valid_count
 
 
@@ -204,90 +211,86 @@ def eddy_gauss_newton_update(
     return EddyGaussNewtonResult(xtx, xty, update, squared_error / valid_count)
 
 
-@njit(cache=True, nogil=True)
+@njit(cache=True, nogil=True, parallel=True, fastmath=False)
 def _eddy_masked_mss_fsl_order(
     predicted: np.ndarray,
     observed: np.ndarray,
     mask: np.ndarray,
 ) -> float:
-    """Accumulate FSL's masked mean squared residual in x-fastest order."""
+    """Accumulate masked mean squared residual in parallel float64."""
 
+    nx, ny, nz = predicted.shape
+    slice_err = np.zeros(nz, dtype=np.float64)
+    slice_cnt = np.zeros(nz, dtype=np.int64)
+    for z in prange(nz):
+        err = 0.0
+        cnt = 0
+        for y in range(ny):
+            for x in range(nx):
+                if mask[x, y, z] != 0:
+                    diff = float(predicted[x, y, z]) - float(observed[x, y, z])
+                    err += diff * diff
+                    cnt += 1
+        slice_err[z] = err
+        slice_cnt[z] = cnt
     squared_error = 0.0
     valid_count = 0
-    for z in range(predicted.shape[2]):
-        for y in range(predicted.shape[1]):
-            for x in range(predicted.shape[0]):
-                if mask[x, y, z] != 0:
-                    residual = np.float32(predicted[x, y, z] - observed[x, y, z])
-                    product = np.float32(residual * mask[x, y, z])
-                    squared_error += float(np.float32(product * product))
-                    valid_count += 1
+    for z in range(nz):
+        squared_error += slice_err[z]
+        valid_count += slice_cnt[z]
     if valid_count == 0:
         return np.inf
     return squared_error / valid_count
 
 
-@njit(cache=True, parallel=True, nogil=True)
+@njit(cache=True, parallel=True, nogil=True, fastmath=False)
 def _sample_eddy_trilinear_mirror_fsl_order(
     values: np.ndarray, coordinates: np.ndarray
 ) -> np.ndarray:
-    """Sample FSL's parameter mask with trilinear mirror extrapolation."""
+    """Sample parameter mask with trilinear mirror extrapolation in float64."""
 
     nx, ny, nz = values.shape
     output = np.empty(values.shape, dtype=np.float32)
     for z in prange(nz):
         for y in range(ny):
             for x in range(nx):
-                coordinate_x = coordinates[x, y, z, 0]
-                coordinate_y = coordinates[x, y, z, 1]
-                coordinate_z = coordinates[x, y, z, 2]
+                coordinate_x = float(coordinates[x, y, z, 0])
+                coordinate_y = float(coordinates[x, y, z, 1])
+                coordinate_z = float(coordinates[x, y, z, 2])
                 lower_x = int(np.floor(coordinate_x))
                 lower_y = int(np.floor(coordinate_y))
                 lower_z = int(np.floor(coordinate_z))
-                dx = np.float32(coordinate_x - lower_x)
-                dy = np.float32(coordinate_y - lower_y)
-                dz = np.float32(coordinate_z - lower_z)
+                dx = coordinate_x - float(lower_x)
+                dy = coordinate_y - float(lower_y)
+                dz = coordinate_z - float(lower_z)
 
-                indices_x = (lower_x, lower_x + 1)
-                indices_y = (lower_y, lower_y + 1)
-                indices_z = (lower_z, lower_z + 1)
-                mirrored_x = [0, 0]
-                mirrored_y = [0, 0]
-                mirrored_z = [0, 0]
-                for offset in range(2):
-                    index_x = indices_x[offset] % (2 * nx)
-                    index_y = indices_y[offset] % (2 * ny)
-                    index_z = indices_z[offset] % (2 * nz)
-                    mirrored_x[offset] = 2 * nx - 1 - index_x if index_x >= nx else index_x
-                    mirrored_y[offset] = 2 * ny - 1 - index_y if index_y >= ny else index_y
-                    mirrored_z[offset] = 2 * nz - 1 - index_z if index_z >= nz else index_z
+                mx0 = lower_x % (2 * nx)
+                mx1 = (lower_x + 1) % (2 * nx)
+                my0 = lower_y % (2 * ny)
+                my1 = (lower_y + 1) % (2 * ny)
+                mz0 = lower_z % (2 * nz)
+                mz1 = (lower_z + 1) % (2 * nz)
+                mx0 = 2 * nx - 1 - mx0 if mx0 >= nx else mx0
+                mx1 = 2 * nx - 1 - mx1 if mx1 >= nx else mx1
+                my0 = 2 * ny - 1 - my0 if my0 >= ny else my0
+                my1 = 2 * ny - 1 - my1 if my1 >= ny else my1
+                mz0 = 2 * nz - 1 - mz0 if mz0 >= nz else mz0
+                mz1 = 2 * nz - 1 - mz1 if mz1 >= nz else mz1
 
-                value_000 = values[mirrored_x[0], mirrored_y[0], mirrored_z[0]]
-                value_001 = values[mirrored_x[0], mirrored_y[0], mirrored_z[1]]
-                value_010 = values[mirrored_x[0], mirrored_y[1], mirrored_z[0]]
-                value_011 = values[mirrored_x[0], mirrored_y[1], mirrored_z[1]]
-                value_100 = values[mirrored_x[1], mirrored_y[0], mirrored_z[0]]
-                value_101 = values[mirrored_x[1], mirrored_y[0], mirrored_z[1]]
-                value_110 = values[mirrored_x[1], mirrored_y[1], mirrored_z[0]]
-                value_111 = values[mirrored_x[1], mirrored_y[1], mirrored_z[1]]
-                temporary_1 = np.float32(
-                    (value_100 - value_000) * dx + value_000
-                )
-                temporary_2 = np.float32(
-                    (value_101 - value_001) * dx + value_001
-                )
-                temporary_3 = np.float32(
-                    (value_110 - value_010) * dx + value_010
-                )
-                temporary_4 = np.float32(
-                    (value_111 - value_011) * dx + value_011
-                )
-                temporary_5 = np.float32(
-                    (temporary_3 - temporary_1) * dy + temporary_1
-                )
-                temporary_6 = np.float32(
-                    (temporary_4 - temporary_2) * dy + temporary_2
-                )
+                value_000 = float(values[mx0, my0, mz0])
+                value_001 = float(values[mx0, my0, mz1])
+                value_010 = float(values[mx0, my1, mz0])
+                value_011 = float(values[mx0, my1, mz1])
+                value_100 = float(values[mx1, my0, mz0])
+                value_101 = float(values[mx1, my0, mz1])
+                value_110 = float(values[mx1, my1, mz0])
+                value_111 = float(values[mx1, my1, mz1])
+                temporary_1 = (value_100 - value_000) * dx + value_000
+                temporary_2 = (value_101 - value_001) * dx + value_001
+                temporary_3 = (value_110 - value_010) * dx + value_010
+                temporary_4 = (value_111 - value_011) * dx + value_011
+                temporary_5 = (temporary_3 - temporary_1) * dy + temporary_1
+                temporary_6 = (temporary_4 - temporary_2) * dy + temporary_2
                 output[x, y, z] = np.float32(
                     (temporary_6 - temporary_5) * dz + temporary_5
                 )
@@ -305,22 +308,26 @@ def _eddy_scan_space_parameter_mask(
     susceptibility_field_hz: np.ndarray
     | PreparedEddySusceptibilityField
     | None = None,
+    *,
+    coordinates: np.ndarray | None = None,
 ) -> np.ndarray:
-    """Transform and threshold FSL's joint model-space parameter mask."""
+    """Transform and threshold the joint model-space parameter mask, reusing coordinates."""
 
-    transformed = transform_eddy_model_to_scan(
-        np.asarray(model_mask, dtype=np.float32),
-        movement_parameters,
-        quadratic_ec_parameters,
-        voxel_sizes_mm,
-        phase_encoding_axis,
-        phase_encoding_sign,
-        readout_seconds,
-        jacobian_modulation=False,
-        susceptibility_field_hz=susceptibility_field_hz,
-    )
+    if coordinates is None:
+        transformed = transform_eddy_model_to_scan(
+            np.asarray(model_mask, dtype=np.float32),
+            movement_parameters,
+            quadratic_ec_parameters,
+            voxel_sizes_mm,
+            phase_encoding_axis,
+            phase_encoding_sign,
+            readout_seconds,
+            jacobian_modulation=False,
+            susceptibility_field_hz=susceptibility_field_hz,
+        )
+        coordinates = transformed.coordinates
     sampled_mask = _sample_eddy_trilinear_mirror_fsl_order(
-        np.ascontiguousarray(model_mask, dtype=np.float32), transformed.coordinates
+        np.ascontiguousarray(model_mask, dtype=np.float32), coordinates
     )
     return np.asarray(sampled_mask > np.float32(0.99), dtype=np.uint8)
 
@@ -340,7 +347,7 @@ def _mean_volumes_fsl_order(scans: np.ndarray) -> np.ndarray:
     return mean
 
 
-@njit(cache=True, nogil=True)
+@njit(cache=True, nogil=True, fastmath=False)
 def _soft_mutual_information_fsl_order(
     first: np.ndarray,
     second: np.ndarray,
@@ -350,99 +357,64 @@ def _soft_mutual_information_fsl_order(
     second_minimum: float,
     second_maximum: float,
 ) -> float:
-    """Evaluate EDDY MutualInfoHelper::SoftMI in x-fastest order."""
+    """Evaluate EDDY MutualInfoHelper::SoftMI in float64 arithmetic."""
 
     number_of_bins = 256
     first_histogram = np.zeros(number_of_bins, dtype=np.float64)
     second_histogram = np.zeros(number_of_bins, dtype=np.float64)
     joint_histogram = np.zeros(number_of_bins * number_of_bins, dtype=np.float64)
     voxel_weight = 0.0
-    first_scale = np.float32(number_of_bins) / np.float32(
-        first_maximum - first_minimum
-    )
-    second_scale = np.float32(number_of_bins) / np.float32(
-        second_maximum - second_minimum
-    )
+    first_scale = float(number_of_bins) / (float(first_maximum) - float(first_minimum))
+    second_scale = float(number_of_bins) / (float(second_maximum) - float(second_minimum))
+    max_edge = float(number_of_bins) - 0.5
     for z in range(first.shape[2]):
         for y in range(first.shape[1]):
             for x in range(first.shape[0]):
-                weight = np.float32(weights[x, y, z])
+                weight = float(weights[x, y, z])
                 if weight == 0.0:
                     continue
-                first_position = np.float32(
-                    np.float32(first[x, y, z] - np.float32(first_minimum))
-                    * first_scale
-                )
-                second_position = np.float32(
-                    np.float32(second[x, y, z] - np.float32(second_minimum))
-                    * second_scale
-                )
-                if first_position <= np.float32(0.5):
+                first_position = (float(first[x, y, z]) - float(first_minimum)) * first_scale
+                second_position = (float(second[x, y, z]) - float(second_minimum)) * second_scale
+                if first_position <= 0.5:
                     first_index = 0
-                    first_remainder = np.float32(0.0)
-                elif first_position >= np.float32(number_of_bins - 0.5):
+                    first_remainder = 0.0
+                elif first_position >= max_edge:
                     first_index = number_of_bins - 1
-                    first_remainder = np.float32(0.0)
+                    first_remainder = 0.0
                 else:
-                    first_index = int(first_position - np.float32(0.5))
-                    first_remainder = np.float32(
-                        first_position - np.float32(0.5) - first_index
-                    )
-                if second_position <= np.float32(0.5):
+                    first_index = int(first_position - 0.5)
+                    first_remainder = first_position - 0.5 - float(first_index)
+                if second_position <= 0.5:
                     second_index = 0
-                    second_remainder = np.float32(0.0)
-                elif second_position >= np.float32(number_of_bins - 0.5):
+                    second_remainder = 0.0
+                elif second_position >= max_edge:
                     second_index = number_of_bins - 1
-                    second_remainder = np.float32(0.0)
+                    second_remainder = 0.0
                 else:
-                    second_index = int(second_position - np.float32(0.5))
-                    second_remainder = np.float32(
-                        second_position - np.float32(0.5) - second_index
-                    )
-                first_low = np.float32(weight * (np.float32(1.0) - first_remainder))
-                first_high = np.float32(weight * first_remainder)
-                second_low = np.float32(
-                    weight * (np.float32(1.0) - second_remainder)
-                )
-                second_high = np.float32(weight * second_remainder)
-                first_histogram[first_index] += float(first_low)
-                second_histogram[second_index] += float(second_low)
-                joint_histogram[second_index * number_of_bins + first_index] += float(
-                    np.float32(
-                        weight
-                        * np.float32(np.float32(1.0) - first_remainder)
-                        * np.float32(np.float32(1.0) - second_remainder)
-                    )
+                    second_index = int(second_position - 0.5)
+                    second_remainder = second_position - 0.5 - float(second_index)
+                omf = 1.0 - first_remainder
+                oms = 1.0 - second_remainder
+                first_histogram[first_index] += weight * omf
+                second_histogram[second_index] += weight * oms
+                joint_histogram[second_index * number_of_bins + first_index] += (
+                    weight * omf * oms
                 )
                 if first_remainder != 0.0:
-                    first_histogram[first_index + 1] += float(first_high)
+                    first_histogram[first_index + 1] += weight * first_remainder
                     joint_histogram[
                         second_index * number_of_bins + first_index + 1
-                    ] += float(
-                        np.float32(
-                            weight
-                            * first_remainder
-                            * np.float32(np.float32(1.0) - second_remainder)
-                        )
-                    )
+                    ] += weight * first_remainder * oms
                 if second_remainder != 0.0:
-                    second_histogram[second_index + 1] += float(second_high)
+                    second_histogram[second_index + 1] += weight * second_remainder
                     joint_histogram[
                         (second_index + 1) * number_of_bins + first_index
-                    ] += float(
-                        np.float32(
-                            weight
-                            * np.float32(np.float32(1.0) - first_remainder)
-                            * second_remainder
-                        )
-                    )
+                    ] += weight * omf * second_remainder
                 if first_remainder != 0.0 and second_remainder != 0.0:
                     joint_histogram[
                         (second_index + 1) * number_of_bins + first_index + 1
-                    ] += float(
-                        np.float32(weight * first_remainder * second_remainder)
-                    )
-                voxel_weight += float(weight)
+                    ] += weight * first_remainder * second_remainder
+                voxel_weight += weight
     if voxel_weight == 0.0:
         return -np.inf
     first_entropy = 0.0
@@ -835,6 +807,7 @@ def run_eddy_b0_iterations(
                     phase_encoding_sign,
                     readout_seconds,
                     prepared_field,
+                    coordinates=derivatives.base.coordinates,
                 )
                 update = eddy_gauss_newton_update(
                     derivatives, scans[..., volume], parameter_mask
@@ -859,6 +832,7 @@ def run_eddy_b0_iterations(
                     phase_encoding_sign,
                     readout_seconds,
                     prepared_field,
+                    coordinates=candidate.coordinates,
                 )
                 candidate_mask *= candidate.mask
                 candidate_mss = _eddy_masked_mss_fsl_order(
@@ -1125,7 +1099,8 @@ def run_eddy_dwi_iterations(
         gp = fit_spherical_gp_weights(
             vectors, hyperparameter_result.hyperparameters
         )
-        predictions = predict_spherical_gp(unwarped, gp)
+        with numba_threads(workers):
+            predictions = predict_spherical_gp(unwarped, gp)
         return joint_mask, hyperparameter_result, gp, predictions
 
     def detect_outliers(
@@ -1153,6 +1128,7 @@ def run_eddy_dwi_iterations(
                 phase_encoding_sign,
                 readout_seconds,
                 prepared_field,
+                coordinates=transformed.coordinates,
             )
             detection_mask *= transformed.mask
             return transformed.values, detection_mask
@@ -1178,23 +1154,30 @@ def run_eddy_dwi_iterations(
         detected: EddyOutlierResult,
         joint_mask: np.ndarray,
         hyperparameters: np.ndarray,
-    ) -> None:
+    ) -> bool:
         nonlocal stored_outliers
         flagged_volumes = _eddy_flagged_volumes(detected.outlier_map)
         if not flagged_volumes:
-            return
+            return False
         leave_one_out_gp = fit_spherical_gp_weights(
             vectors, hyperparameters, exclude_target=True
         )
-        leave_one_out_predictions = predict_spherical_gp(
-            unwarped, leave_one_out_gp, exclude_target=True
-        )
+        with numba_threads(workers):
+            leave_one_out_subset = predict_spherical_gp(
+                unwarped,
+                leave_one_out_gp,
+                exclude_target=True,
+                target_indices=flagged_volumes,
+            )
+        flagged_lookup = {
+            volume: pos for pos, volume in enumerate(flagged_volumes)
+        }
 
         def replacement_volume(
             volume: int,
         ) -> tuple[int, np.ndarray, np.ndarray]:
             transformed = transform_eddy_model_to_scan(
-                leave_one_out_predictions[..., volume],
+                leave_one_out_subset[..., flagged_lookup[volume]],
                 movement[volume],
                 eddy[volume],
                 voxel_sizes_mm,
@@ -1229,6 +1212,7 @@ def run_eddy_dwi_iterations(
                 replacement_mask,
                 volume,
             )
+        return True
 
     try:
         for _iteration in range(number_of_iterations):
@@ -1236,12 +1220,12 @@ def run_eddy_dwi_iterations(
                 load_prediction_state()
             )
             outlier_result = detect_outliers(predictions, joint_mask)
-            if _iteration:
-                replace_detected_outliers(
-                    outlier_result,
-                    joint_mask,
-                    hyperparameter_result.hyperparameters,
-                )
+            if _iteration and replace_detected_outliers(
+                outlier_result,
+                joint_mask,
+                hyperparameter_result.hyperparameters,
+            ):
+                # Recompute prediction state only when at least one volume was replaced.
                 joint_mask, hyperparameter_result, _gp, predictions = (
                     load_prediction_state()
                 )
@@ -1269,6 +1253,7 @@ def run_eddy_dwi_iterations(
                     phase_encoding_sign,
                     readout_seconds,
                     prepared_field,
+                    coordinates=derivatives.base.coordinates,
                 )
                 update = eddy_gauss_newton_update(
                     derivatives, scans[..., volume], parameter_mask
@@ -1295,6 +1280,7 @@ def run_eddy_dwi_iterations(
                     phase_encoding_sign,
                     readout_seconds,
                     prepared_field,
+                    coordinates=candidate.coordinates,
                 )
                 candidate_mask *= candidate.mask
                 candidate_mss = _eddy_masked_mss_fsl_order(
@@ -1432,9 +1418,10 @@ def run_simnibs46_eddy(
     align_shells_post_eddy: bool = True,
     progress: Callable[[str, int, int], None] | None = None,
 ) -> EddyRunResult:
-    """执行单壳层 EDDY 核心；空间数组必须已按 FSL 内部 radiological 方式排列。
+    """Run the single-shell EDDY core on arrays in FSL internal radiological layout.
 
-    梯度、相位编码和运动参数均使用 FSL scaled-mm 坐标，NIfTI 存储转换由入口负责。
+    Gradients, phase encoding, and movement parameters use FSL scaled-mm coordinates;
+    NIfTI storage conversion is handled by the caller.
     """
 
     _validate_eddy_readout_seconds(readout_seconds)
@@ -1586,12 +1573,45 @@ def run_simnibs46_eddy(
         progress("register_dwi", 1, 1)
         progress("align_shells", 0, 1)
     dwi_movement = dwi_result.movement_parameters.copy()
+    movement = np.zeros((values.shape[3], 6), dtype=np.float64)
+    movement[b0_indices] = b0_result.movement_parameters
+    movement[dwi_indices] = dwi_movement
+    # Match FSL ECScanManager::ApplyLocationReference() (global index 0 reference)
+    # before final resampling so both b0 and DWI share the same reference frame.
+    applied_global_reference = int(b0_indices[0]) != 0
+    if applied_global_reference:
+        movement = _apply_eddy_dwi_location_reference(
+            movement, values.shape[:3], voxel_sizes_mm, reference=0
+        )
+        dwi_movement = movement[dwi_indices].copy()
     if progress is not None:
         progress("align_shells", 1, 1)
         progress("final_resampling", 0, int(values.shape[3]))
 
     corrected_scaled = np.empty_like(scaled)
-    corrected_scaled[..., b0_indices] = b0_result.unwarped_scans
+    if applied_global_reference:
+        b0_joint_mask = np.ones(values.shape[:3], dtype=np.uint8)
+        for global_index in b0_indices:
+            transformed = transform_eddy_scan_to_model(
+                scaled[..., int(global_index)],
+                movement[int(global_index)],
+                np.zeros(10, dtype=np.float64),
+                voxel_sizes_mm,
+                phase_encoding_axis,
+                phase_encoding_sign,
+                readout_seconds,
+                susceptibility_field_hz=prepared_field,
+            )
+            corrected_scaled[..., int(global_index)] = transformed.values
+            b0_joint_mask *= transformed.mask
+        b0_result = EddyB0RegistrationResult(
+            movement[b0_indices].copy(),
+            corrected_scaled[..., b0_indices].copy(),
+            b0_result.iterations,
+            b0_joint_mask,
+        )
+    else:
+        corrected_scaled[..., b0_indices] = b0_result.unwarped_scans
     dwi_scan_space = (
         dwi_result.formal_scan_space_scans
         if dwi_result.formal_scan_space_scans is not None
@@ -1602,45 +1622,53 @@ def run_simnibs46_eddy(
         )
     )
 
-    def resample_dwi(local_index: int) -> tuple[int, np.ndarray, np.ndarray]:
-        transformed = transform_eddy_scan_to_model(
-            dwi_scan_space[..., local_index],
-            dwi_movement[local_index],
-            dwi_result.quadratic_ec_parameters[local_index],
-            voxel_sizes_mm,
-            phase_encoding_axis,
-            phase_encoding_sign,
-            readout_seconds,
-            susceptibility_field_hz=prepared_field,
-        )
-        return local_index, transformed.values, transformed.mask
-
-    dwi_local_indices = tuple(range(dwi_indices.size))
-    executor, previous_numba_threads = _create_numba_executor(
-        workers, dwi_indices.size
-    )
-    try:
-        resampled_dwi = (
-            list(executor.map(resample_dwi, dwi_local_indices))
-            if executor is not None
-            else list(map(resample_dwi, dwi_local_indices))
-        )
-    finally:
-        _shutdown_numba_executor(executor, previous_numba_threads)
     final_joint_mask = b0_result.joint_mask.copy()
-    for completed, (local_index, corrected, sampled_mask) in enumerate(
-        resampled_dwi, start=1
+    if (
+        replace_outliers
+        and not applied_global_reference
+        and dwi_result.formal_scan_space_scans is None
     ):
-        corrected_scaled[..., int(dwi_indices[local_index])] = corrected
-        final_joint_mask *= sampled_mask
+        # Reuse unwarped DWI scans directly when movement reference did not change.
+        corrected_scaled[..., dwi_indices] = dwi_result.unwarped_scans
+        final_joint_mask *= dwi_result.joint_mask
         if progress is not None:
-            progress("final_resampling", int(b0_indices.size) + completed, values.shape[3])
-    if progress is not None and b0_indices.size:
-        progress("final_resampling", values.shape[3], values.shape[3])
+            progress("final_resampling", values.shape[3], values.shape[3])
+    else:
+        def resample_dwi(local_index: int) -> tuple[int, np.ndarray, np.ndarray]:
+            transformed = transform_eddy_scan_to_model(
+                dwi_scan_space[..., local_index],
+                dwi_movement[local_index],
+                dwi_result.quadratic_ec_parameters[local_index],
+                voxel_sizes_mm,
+                phase_encoding_axis,
+                phase_encoding_sign,
+                readout_seconds,
+                susceptibility_field_hz=prepared_field,
+            )
+            return local_index, transformed.values, transformed.mask
 
-    movement = np.zeros((values.shape[3], 6), dtype=np.float64)
-    movement[b0_indices] = b0_result.movement_parameters
-    movement[dwi_indices] = dwi_movement
+        dwi_local_indices = tuple(range(dwi_indices.size))
+        executor, previous_numba_threads = _create_numba_executor(
+            workers, dwi_indices.size
+        )
+        try:
+            resampled_dwi = (
+                list(executor.map(resample_dwi, dwi_local_indices))
+                if executor is not None
+                else list(map(resample_dwi, dwi_local_indices))
+            )
+        finally:
+            _shutdown_numba_executor(executor, previous_numba_threads)
+        for completed, (local_index, corrected, sampled_mask) in enumerate(
+            resampled_dwi, start=1
+        ):
+            corrected_scaled[..., int(dwi_indices[local_index])] = corrected
+            final_joint_mask *= sampled_mask
+            if progress is not None:
+                progress("final_resampling", int(b0_indices.size) + completed, values.shape[3])
+        if progress is not None and b0_indices.size:
+            progress("final_resampling", values.shape[3], values.shape[3])
+
     eddy = np.zeros((values.shape[3], 10), dtype=np.float64)
     eddy[dwi_indices] = dwi_result.quadratic_ec_parameters
     rotated = rotate_bvecs_eddy(
@@ -1694,7 +1722,7 @@ def run_eddy_nifti(
     component_mode: str = "physical",
     progress: Callable[[str, int, int], None] | None = None,
 ) -> dict[str, object]:
-    """在 NIfTI 存储和 FSL 内部坐标之间转换，执行 EDDY 并保存结果。"""
+    """Convert between NIfTI storage and FSL internal coordinates, run EDDY, and save outputs."""
 
     import nibabel as nib
 
@@ -1745,7 +1773,7 @@ def run_eddy_nifti(
         raise ValueError("brain mask and DWI must share one affine")
     bvals, loaded_bvecs = load_gradients(bvals_file, bvecs_file)
     if component_mode == "physical":
-        # 存储轴重排须同步改变梯度分量；下面的内部 x 反射不再次改变 FSL bvec。
+        # Reordering storage axes must transform gradients; the internal x flip does not alter FSL bvecs.
         loaded_bvecs = reorient_bvecs_fsl(
             loaded_bvecs, source_dwi_image.affine
         )
@@ -1801,7 +1829,7 @@ def run_eddy_nifti(
         progress=progress,
     )
     algorithm_seconds = perf_counter() - started
-    # 仅恢复空间数组；运动、EC、shell 变换和旋转后 bvec 保持 FSL 内部参数语义。
+    # Restore spatial arrays only; movement, EC, shell transforms, and rotated bvecs stay in FSL coordinates.
     corrected_scans = (
         result.corrected_scans[::-1] if radiological_flip else result.corrected_scans
     )

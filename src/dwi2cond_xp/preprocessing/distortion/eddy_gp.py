@@ -8,8 +8,6 @@ from itertools import islice
 import numpy as np
 from numba import njit, prange
 
-from dwi2cond_xp.core.runtime import set_available_numba_threads
-
 
 GP_VOXEL_SELECTION_ATTEMPT_LIMIT = 100_000_000
 
@@ -338,41 +336,64 @@ def fit_spherical_gp_weights(
     )
 
 
-@njit(cache=True, parallel=True)
-def _spherical_gp_predict_kernel(
-    scans: np.ndarray, weights: np.ndarray, exclude_target: bool
-) -> tuple[np.ndarray, np.ndarray]:
-    """Apply FSL shell mean correction and ordered double prediction products."""
+@njit(cache=True, nogil=True, parallel=True, fastmath=False)
+def _predict_spherical_gp_kernel(
+    flat_scans: np.ndarray,
+    weights: np.ndarray,
+    target_idx: np.ndarray,
+    exclude_target: bool,
+) -> tuple[np.ndarray, int]:
+    """Predict single-shell GP volumes in parallel without materializing float64 copies."""
 
-    nx, ny, nz, volume_count = scans.shape
-    voxel_count = nx * ny * nz
-    flattened = scans.reshape((voxel_count, volume_count))
-    means = np.empty(voxel_count, dtype=np.float32)
-    centered = np.empty_like(flattened)
-    output = np.empty_like(flattened)
-    for voxel in prange(voxel_count):
-        shell_mean = np.float32(0.0)
-        for volume in range(volume_count):
-            shell_mean = np.float32(shell_mean + flattened[voxel, volume])
-        shell_mean = np.float32(shell_mean / volume_count)
-        means[voxel] = shell_mean
-        for volume in range(volume_count):
-            centered[voxel, volume] = np.float32(flattened[voxel, volume] - shell_mean)
-        for target in range(volume_count):
-            prediction = 0.0
-            valid = True
-            for volume in range(volume_count):
-                if exclude_target and volume == target:
+    n_vox = flat_scans.shape[0]
+    n_vol = flat_scans.shape[1]
+    n_out = target_idx.size
+    out = np.zeros((n_vox, n_out), dtype=np.float32)
+    chunk_size = 256
+    n_chunks = (n_vox + chunk_size - 1) // chunk_size
+    nonfinite_count = 0
+    inv_nvol = 1.0 / float(n_vol)
+
+    for chunk in prange(n_chunks):
+        v0 = chunk * chunk_size
+        v1 = v0 + chunk_size
+        if v1 > n_vox:
+            v1 = n_vox
+        centered = np.empty(n_vol, dtype=np.float64)
+        for v in range(v0, v1):
+            total = 0.0
+            bad = False
+            for j in range(n_vol):
+                val = float(flat_scans[v, j])
+                if not np.isfinite(val):
+                    bad = True
+                    break
+                total += val
+            if bad:
+                nonfinite_count += 1
+                continue
+            mean = total * inv_nvol
+            zero_count = 0
+            for j in range(n_vol):
+                c = float(flat_scans[v, j]) - mean
+                centered[j] = c
+                if c == 0.0:
+                    zero_count += 1
+            for k in range(n_out):
+                t = target_idx[k]
+                zc = zero_count
+                if exclude_target and centered[t] == 0.0:
+                    zc -= 1
+                if zc > 0:
+                    out[v, k] = np.float32(0.0)
                     continue
-                value = centered[voxel, volume]
-                if value == 0.0:
-                    valid = False
-                prediction += weights[target, volume] * float(value)
-            if valid:
-                output[voxel, target] = np.float32(shell_mean + np.float32(prediction))
-            else:
-                output[voxel, target] = np.float32(0.0)
-    return output.reshape(scans.shape), means.reshape(scans.shape[:3])
+                acc = 0.0
+                for j in range(n_vol):
+                    if exclude_target and j == t:
+                        continue
+                    acc += weights[t, j] * centered[j]
+                out[v, k] = np.float32(acc + mean)
+    return out, nonfinite_count
 
 
 def predict_spherical_gp(
@@ -380,22 +401,34 @@ def predict_spherical_gp(
     model: EddySphericalGP,
     *,
     exclude_target: bool = False,
+    target_indices: Sequence[int] | None = None,
 ) -> np.ndarray:
-    """Predict all single-shell volumes with FSL's mean-corrected GP ordering."""
+    """Predict single-shell volumes via a parallel mean-centered Numba kernel."""
 
     values = np.asarray(scans)
-    if values.ndim != 4 or values.shape[3] != model.prediction_weights.shape[0]:
+    n_vol = model.prediction_weights.shape[0]
+    if values.ndim != 4 or values.shape[3] != n_vol:
         raise ValueError("scans must have shape (X, Y, Z, N) matching the GP")
-    if values.dtype != np.float32:
-        values = values.astype(np.float32)
-    if not np.all(np.isfinite(values)):
-        raise ValueError("GP input scans must be finite")
-    predictions, _means = _spherical_gp_predict_kernel(
-        np.ascontiguousarray(values),
-        np.ascontiguousarray(model.prediction_weights),
-        exclude_target,
+    if values.dtype not in (np.float32, np.float64):
+        values = values.astype(np.float64)
+    else:
+        values = np.ascontiguousarray(values)
+    weights = np.ascontiguousarray(model.prediction_weights, dtype=np.float64)
+    if target_indices is None:
+        target_idx = np.arange(n_vol, dtype=np.int64)
+    else:
+        target_idx = np.asarray(list(target_indices), dtype=np.int64)
+        if target_idx.size > 0 and (
+            np.any(target_idx < 0) or np.any(target_idx >= n_vol)
+        ):
+            raise ValueError(f"target_indices must be within [0, {n_vol})")
+    flat = values.reshape(-1, n_vol)
+    predicted, nonfinite_count = _predict_spherical_gp_kernel(
+        flat, weights, target_idx, bool(exclude_target)
     )
-    return predictions
+    if nonfinite_count > 0:
+        raise ValueError("GP input scans must be finite")
+    return predicted.reshape(values.shape[:3] + (target_idx.size,))
 
 
 @njit(cache=True, parallel=True, nogil=True)
@@ -418,12 +451,11 @@ def _eddy_slice_statistics_fsl_order(
         for y in range(observed.shape[1]):
             for x in range(observed.shape[0]):
                 if mask[x, y, slice_index, volume] != 0:
-                    difference = np.float32(
-                        observed[x, y, slice_index, volume]
-                        - predicted[x, y, slice_index, volume]
+                    difference = float(observed[x, y, slice_index, volume]) - float(
+                        predicted[x, y, slice_index, volume]
                     )
-                    mean += float(difference)
-                    mean_squared += float(np.float32(difference * difference))
+                    mean += difference
+                    mean_squared += difference * difference
                     count += 1
         counts[volume, slice_index] = count
         if count:

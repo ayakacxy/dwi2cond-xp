@@ -22,7 +22,7 @@ Start with [the README](../README.md) for installation and the main workflow. De
 
 ## Versions and development
 
-- [Release notes and migration](en/archive/RELEASE_NOTES_v0.4.0.md)
+- [v0.6.0 release notes and upgrade guide](en/RELEASE_NOTES_v0.6.0.md) (archived: [v0.4.0](en/archive/RELEASE_NOTES_v0.4.0.md))
 - [Project status](en/ROADMAP.md) and [changelog](en/CHANGELOG.md)
 - [Community, security, and release guide](en/COMMUNITY.md)
 - [Third-party notices](../THIRD_PARTY_NOTICES.md)

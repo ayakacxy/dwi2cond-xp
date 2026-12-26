@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ProcessPoolExecutor
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -14,7 +13,7 @@ from scipy.ndimage import label
 from scipy.spatial import cKDTree
 from scipy.sparse import csr_matrix
 
-from dwi2cond_xp.core.runtime import set_available_numba_threads
+from dwi2cond_xp.core.runtime import numba_threads
 
 
 @dataclass(frozen=True)
@@ -558,18 +557,33 @@ def _self_intersection_score(
     original: np.ndarray,
     mean_edge: float,
     original_mean_edge: float,
+    neighbours: np.ndarray | None = None,
+    neighbour_valid: np.ndarray | None = None,
 ) -> float:
+    """Compute FSL mesh::self_intersection with 1-ring exclusion and ordered-pair weighting."""
+
     pairs = cKDTree(vertices).query_pairs(mean_edge, output_type="ndarray")
     if pairs.size == 0:
         return 0.0
+    if neighbours is not None and neighbour_valid is not None:
+        u = pairs[:, 0]
+        v = pairs[:, 1]
+        is_adjacent = np.any(
+            neighbour_valid[u] & (neighbours[u] == v[:, None]), axis=1
+        )
+        pairs = pairs[~is_adjacent]
+        if pairs.size == 0:
+            return 0.0
     current_distance = np.linalg.norm(
         vertices[pairs[:, 0]] - vertices[pairs[:, 1]], axis=1
     )
     original_distance = np.linalg.norm(
         original[pairs[:, 0]] - original[pairs[:, 1]], axis=1
     )
+    # Match FSL mesh.cpp:959-971 ordered (i, j) double loop against threshold 4000.0.
     return float(
-        np.sum(
+        2.0
+        * np.sum(
             (current_distance / mean_edge - original_distance / original_mean_edge) ** 2
         )
     )
@@ -627,27 +641,27 @@ def _evolve_surface(
         inward_distances, inward_updates_maximum = _fsl_inward_sampling_contract(
             voxel_sizes
         )
-        set_available_numba_threads(workers)
-        evolved = _evolve_surface_optimized(
-            image,
-            original,
-            faces,
-            neighbours,
-            neighbour_valid,
-            incident_faces,
-            incident_valid,
-            voxel_sizes,
-            inward_distances,
-            inward_updates_maximum,
-            threshold_2,
-            threshold,
-            median,
-            fractional_threshold**0.275,
-            center_z,
-            radius,
-            gradient_threshold,
-            pass_number,
-        )
+        with numba_threads(workers):
+            evolved = _evolve_surface_optimized(
+                image,
+                original,
+                faces,
+                neighbours,
+                neighbour_valid,
+                incident_faces,
+                incident_valid,
+                voxel_sizes,
+                inward_distances,
+                inward_updates_maximum,
+                threshold_2,
+                threshold,
+                median,
+                fractional_threshold**0.275,
+                center_z,
+                radius,
+                gradient_threshold,
+                pass_number,
+            )
         _, _, final_distances = _mesh_geometry(
             evolved,
             faces,
@@ -658,7 +672,7 @@ def _evolve_surface(
         )
         mean_edge = float(np.mean(final_distances))
         score = _self_intersection_score(
-            evolved, original, mean_edge, original_mean_edge
+            evolved, original, mean_edge, original_mean_edge, neighbours, neighbour_valid
         )
         return evolved, score, mean_edge
     evolved = vertices.copy()
@@ -732,36 +746,57 @@ def _evolve_surface(
         neighbour_valid,
     )
     mean_edge = float(np.mean(final_distances))
-    score = _self_intersection_score(evolved, original, mean_edge, original_mean_edge)
+    score = _self_intersection_score(
+        evolved, original, mean_edge, original_mean_edge, neighbours, neighbour_valid
+    )
     return evolved, score, mean_edge
 
 
-def _draw_surface_chunk(
+@njit(cache=True, nogil=True, parallel=True, fastmath=False)
+def _draw_surface_parallel(
     vertices_mm: np.ndarray,
     faces: np.ndarray,
     shape: tuple[int, int, int],
     voxel_sizes: np.ndarray,
 ) -> np.ndarray:
-    barrier = np.zeros(shape, dtype=bool)
-    step_mm = float(np.min(voxel_sizes)) * 0.5
-    for face in faces:
-        first, second, third = vertices_mm[face]
-        edge = first - second
-        edge_length = float(np.linalg.norm(edge))
-        edge_direction = edge / edge_length
-        for distance in np.arange(0.0, edge_length + np.finfo(float).eps, step_mm):
-            edge_point = second + distance * edge_direction
-            cross_edge = edge_point - third
-            cross_length = float(np.linalg.norm(cross_edge))
-            cross_direction = cross_edge / cross_length
-            cross_distances = np.arange(
-                0.0, cross_length + np.finfo(float).eps, step_mm
-            )
-            samples = third + cross_distances[:, None] * cross_direction
-            voxels = np.floor(samples / voxel_sizes + 0.5).astype(np.int64)
-            valid = np.all((voxels >= 0) & (voxels < np.asarray(shape)), axis=1)
-            voxels = voxels[valid]
-            barrier[voxels[:, 0], voxels[:, 1], voxels[:, 2]] = True
+    """Rasterize triangle faces onto a boolean voxel barrier in parallel."""
+
+    nx, ny, nz = shape
+    barrier = np.zeros((nx, ny, nz), dtype=np.bool_)
+    sx, sy, sz = voxel_sizes[0], voxel_sizes[1], voxel_sizes[2]
+    step_mm = min(sx, min(sy, sz)) * 0.5
+    eps = 2.220446049250313e-16
+    for face_idx in prange(faces.shape[0]):
+        i0 = faces[face_idx, 0]
+        i1 = faces[face_idx, 1]
+        i2 = faces[face_idx, 2]
+        v0x, v0y, v0z = vertices_mm[i0, 0], vertices_mm[i0, 1], vertices_mm[i0, 2]
+        v1x, v1y, v1z = vertices_mm[i1, 0], vertices_mm[i1, 1], vertices_mm[i1, 2]
+        v2x, v2y, v2z = vertices_mm[i2, 0], vertices_mm[i2, 1], vertices_mm[i2, 2]
+        ex, ey, ez = v0x - v1x, v0y - v1y, v0z - v1z
+        edge_len = np.sqrt(ex * ex + ey * ey + ez * ez)
+        if edge_len <= 0.0:
+            continue
+        edx, edy, edz = ex / edge_len, ey / edge_len, ez / edge_len
+        n_edge = int(np.floor((edge_len + eps) / step_mm)) + 1
+        for k in range(n_edge):
+            dist = k * step_mm
+            epx = v1x + dist * edx
+            epy = v1y + dist * edy
+            epz = v1z + dist * edz
+            cx, cy, cz = epx - v2x, epy - v2y, epz - v2z
+            cross_len = np.sqrt(cx * cx + cy * cy + cz * cz)
+            if cross_len <= 0.0:
+                continue
+            cdx, cdy, cdz = cx / cross_len, cy / cross_len, cz / cross_len
+            n_cross = int(np.floor((cross_len + eps) / step_mm)) + 1
+            for m in range(n_cross):
+                cdist = m * step_mm
+                vx = int(np.floor((v2x + cdist * cdx) / sx + 0.5))
+                vy = int(np.floor((v2y + cdist * cdy) / sy + 0.5))
+                vz = int(np.floor((v2z + cdist * cdz) / sz + 0.5))
+                if 0 <= vx < nx and 0 <= vy < ny and 0 <= vz < nz:
+                    barrier[vx, vy, vz] = True
     return barrier
 
 
@@ -773,19 +808,17 @@ def _rasterize_surface(
     *,
     workers: int,
 ) -> np.ndarray:
-    chunks = np.array_split(faces, min(workers, faces.shape[0]))
-    if len(chunks) == 1:
-        barrier = _draw_surface_chunk(vertices_mm, chunks[0], shape, voxel_sizes)
-    else:
-        with ProcessPoolExecutor(max_workers=len(chunks)) as executor:
-            futures = [
-                executor.submit(
-                    _draw_surface_chunk, vertices_mm, chunk, shape, voxel_sizes
-                )
-                for chunk in chunks
-            ]
-            barriers = [future.result() for future in futures]
-        barrier = np.logical_or.reduce(barriers)
+    """Rasterize the closed BET surface using a single parallel Numba kernel."""
+
+    from dwi2cond_xp.core.runtime import numba_threads
+
+    with numba_threads(workers):
+        barrier = _draw_surface_parallel(
+            np.ascontiguousarray(vertices_mm, dtype=np.float64),
+            np.ascontiguousarray(faces, dtype=np.int64),
+            (int(shape[0]), int(shape[1]), int(shape[2])),
+            np.ascontiguousarray(voxel_sizes, dtype=np.float64),
+        )
     components, _ = label(~barrier)
     center_voxel = np.floor(np.mean(vertices_mm, axis=0) / voxel_sizes).astype(int)
     center_voxel = np.clip(center_voxel, 0, np.asarray(shape) - 1)

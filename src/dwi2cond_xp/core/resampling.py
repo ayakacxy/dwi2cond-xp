@@ -23,20 +23,20 @@ _INTERPOLATION_ORDER = {
 
 
 def _fsl_sinc_table(window_name: str) -> np.ndarray:
-    positions = np.linspace(-3.0, 3.0, 1201, dtype=np.float32)
-    sinc = np.empty(positions.shape, dtype=np.float32)
-    near_zero = np.abs(positions) < np.float32(1e-7)
+    positions = np.linspace(-3.0, 3.0, 1201, dtype=np.float64)
+    sinc = np.empty(positions.shape, dtype=np.float64)
+    near_zero = np.abs(positions) < 1e-7
     sinc[near_zero] = 1.0 - np.abs(positions[near_zero])
-    radians = np.float32(np.pi) * positions[~near_zero]
+    radians = np.pi * positions[~near_zero]
     sinc[~near_zero] = np.sin(radians) / radians
-    radians_window = np.float32(np.pi) * positions / np.float32(3.0)
+    radians_window = np.pi * positions / 3.0
     if window_name == "hanning":
-        window = np.float32(0.5) + np.float32(0.5) * np.cos(radians_window)
+        window = 0.5 + 0.5 * np.cos(radians_window)
     elif window_name == "blackman":
         window = (
-            np.float32(0.42)
-            + np.float32(0.5) * np.cos(radians_window)
-            + np.float32(0.08) * np.cos(np.float32(2.0) * radians_window)
+            0.42
+            + 0.5 * np.cos(radians_window)
+            + 0.08 * np.cos(2.0 * radians_window)
         )
     else:
         raise ValueError("window_name must be hanning or blackman")
@@ -50,12 +50,12 @@ _FSL_BLACKMAN_SINC = _fsl_sinc_table("blackman")
 def _fsl_sinc_kernel_values(
     distance: np.ndarray, kernel: np.ndarray = _FSL_HANNING_SINC
 ) -> np.ndarray:
-    values = np.asarray(distance, dtype=np.float32)
-    lookup = values / np.float32(3.0) * np.float32(600.0) + np.float32(601.0)
+    values = np.asarray(distance, dtype=np.float64)
+    lookup = values / 3.0 * 600.0 + 601.0
     lower = np.floor(lookup).astype(np.int64)
     fraction = lookup - lower
     valid = (lower >= 1) & (lower <= 1200)
-    result = np.zeros(values.shape, dtype=np.float32)
+    result = np.zeros(values.shape, dtype=np.float64)
     result[valid] = (
         kernel[lower[valid] - 1] * (1.0 - fraction[valid])
         + kernel[lower[valid]] * fraction[valid]
@@ -71,7 +71,7 @@ def _fsl_sinc_sample_reference(
     kernel: np.ndarray = _FSL_HANNING_SINC,
     padding: float = 0.0,
 ) -> np.ndarray:
-    """使用指定的 FSL width-7 sinc 窗函数执行向量化参考采样。"""
+    """Vectorized reference implementation using the given FSL width-7 sinc window."""
 
     base = np.floor(coordinates).astype(np.int64)
     convolution = np.zeros(coordinates.shape[1], dtype=np.float32)
@@ -115,73 +115,72 @@ def _fsl_sinc_sample_reference(
     return sampled
 
 
-@njit(cache=True, nogil=True, inline="always")
-def _fsl_sinc_weight(distance: np.float32, kernel: np.ndarray) -> np.float32:
-    """Return one sinc weight from FSL's 1,201-point lookup table."""
+@njit(cache=True, nogil=True, inline="always", fastmath=False)
+def _fsl_sinc_weight(distance: float, kernel: np.ndarray) -> float:
+    """Return one sinc weight from FSL's 1,201-point lookup table in float64."""
 
-    lookup = np.float32(
-        distance / np.float32(3.0) * np.float32(600.0) + np.float32(601.0)
-    )
+    lookup = distance / 3.0 * 600.0 + 601.0
     lower = int(np.floor(lookup))
     if lower < 1 or lower > 1200:
-        return np.float32(0.0)
-    # Subtracting an int64 index from the reference vector kernel's float32
-    # lookup value promotes the result to float64.
-    fraction = float(lookup) - float(lower)
-    return np.float32(
-        float(kernel[lower - 1]) * (1.0 - fraction)
-        + float(kernel[lower]) * fraction
-    )
+        return 0.0
+    fraction = lookup - float(lower)
+    return float(kernel[lower - 1]) * (1.0 - fraction) + float(kernel[lower]) * fraction
 
 
-@njit(cache=True, nogil=True, parallel=True)
+@njit(cache=True, nogil=True, parallel=True, fastmath=False)
 def _fsl_sinc_sample_kernel(
     source: np.ndarray,
     coordinates: np.ndarray,
-    cval: np.float32,
+    cval: float,
     kernel: np.ndarray,
-    padding: np.float32,
+    padding: float,
 ) -> np.ndarray:
-    """Parallelize output points while retaining the fixed z/y/x sum order per point."""
+    """Sample width-7 sinc with 1D precomputed weights (21 lookups vs 399)."""
 
-    sampled = np.full(coordinates.shape[1], cval, dtype=np.float32)
-    for position in prange(coordinates.shape[1]):
-        xcoord = coordinates[0, position]
-        ycoord = coordinates[1, position]
-        zcoord = coordinates[2, position]
+    nx, ny, nz = source.shape[0], source.shape[1], source.shape[2]
+    n_points = coordinates.shape[1]
+    sampled = np.full(n_points, cval, dtype=np.float32)
+    for position in prange(n_points):
+        xcoord = float(coordinates[0, position])
+        ycoord = float(coordinates[1, position])
+        zcoord = float(coordinates[2, position])
         if not (
-            -padding <= xcoord <= source.shape[0] - 1 + padding
-            and -padding <= ycoord <= source.shape[1] - 1 + padding
-            and -padding <= zcoord <= source.shape[2] - 1 + padding
+            -padding <= xcoord <= nx - 1 + padding
+            and -padding <= ycoord <= ny - 1 + padding
+            and -padding <= zcoord <= nz - 1 + padding
         ):
             continue
         xbase = int(np.floor(xcoord))
         ybase = int(np.floor(ycoord))
         zbase = int(np.floor(zcoord))
-        convolution = np.float32(0.0)
-        kernel_sum = np.float32(0.0)
-        for zoffset in range(-3, 4):
-            zindex = zbase + zoffset
-            wz = _fsl_sinc_weight(np.float32(zcoord - zindex), kernel)
-            for yoffset in range(-3, 4):
-                yindex = ybase + yoffset
-                wy = _fsl_sinc_weight(np.float32(ycoord - yindex), kernel)
-                yz_weight = np.float32(wy * wz)
-                for xoffset in range(-3, 4):
-                    xindex = xbase + xoffset
-                    if (
-                        0 <= xindex < source.shape[0]
-                        and 0 <= yindex < source.shape[1]
-                        and 0 <= zindex < source.shape[2]
-                    ):
-                        wx = _fsl_sinc_weight(np.float32(xcoord - xindex), kernel)
-                        weight = np.float32(wx * yz_weight)
-                        convolution = np.float32(
-                            convolution
-                            + np.float32(source[xindex, yindex, zindex] * weight)
-                        )
-                        kernel_sum = np.float32(kernel_sum + weight)
-        if abs(kernel_sum) > np.float32(1e-9):
+        wx = np.empty(7, dtype=np.float64)
+        wy = np.empty(7, dtype=np.float64)
+        wz = np.empty(7, dtype=np.float64)
+        for offset in range(7):
+            shift = offset - 3
+            wx[offset] = _fsl_sinc_weight(xcoord - (xbase + shift), kernel)
+            wy[offset] = _fsl_sinc_weight(ycoord - (ybase + shift), kernel)
+            wz[offset] = _fsl_sinc_weight(zcoord - (zbase + shift), kernel)
+        x0 = max(0, 3 - xbase)
+        x1 = min(7, nx + 3 - xbase)
+        y0 = max(0, 3 - ybase)
+        y1 = min(7, ny + 3 - ybase)
+        z0 = max(0, 3 - zbase)
+        z1 = min(7, nz + 3 - zbase)
+        convolution = 0.0
+        kernel_sum = 0.0
+        for zo in range(z0, z1):
+            zi = zbase + zo - 3
+            wzv = wz[zo]
+            for yo in range(y0, y1):
+                yi = ybase + yo - 3
+                yz_weight = wy[yo] * wzv
+                for xo in range(x0, x1):
+                    xi = xbase + xo - 3
+                    weight = wx[xo] * yz_weight
+                    convolution += float(source[xi, yi, zi]) * weight
+                    kernel_sum += weight
+        if abs(kernel_sum) > 1e-9:
             sampled[position] = np.float32(convolution / kernel_sum)
     return sampled
 
@@ -194,14 +193,14 @@ def _fsl_sinc_sample(
     kernel: np.ndarray = _FSL_HANNING_SINC,
     padding: float = 0.0,
 ) -> np.ndarray:
-    """使用指定的 FSL width-7 sinc 窗函数执行优化采样。"""
+    """Sample using FSL width-7 windowed sinc with precomputed 1D weights."""
 
     return _fsl_sinc_sample_kernel(
         np.asarray(source, dtype=np.float32),
         np.asarray(coordinates, dtype=np.float64),
-        np.float32(cval),
-        np.asarray(kernel, dtype=np.float32),
-        np.float32(padding),
+        float(cval),
+        np.asarray(kernel, dtype=np.float64),
+        float(padding),
     )
 
 
@@ -289,7 +288,7 @@ def resample_image(
         displacement is None and order == 1
         and linear_extrapolation == "partial"
     ):
-        # 纯仿射线性采样可直接由 SciPy 生成坐标，省去每块完整网格和三次矩阵搬运。
+        # Pure affine linear sampling can delegate coordinate generation to SciPy.
         mapping = inverse_source @ inverse_world @ target_affine
         for channel in range(channels):
             source = values if values.ndim == 3 else values[..., channel]

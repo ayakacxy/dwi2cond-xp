@@ -8,11 +8,11 @@
 
 `dwi2cond-xp` 使用 Python 3.11，核心数值依赖锁定为 NumPy `2.3.0` 与 Numba `0.64.0`。SimNIBS 集成流程需要 SimNIBS `4.6.0`，张量计算核心则可独立运行。
 
-在已有 SimNIBS 4.6.0 环境中安装（不改动原有依赖），可从 [v0.4.0 发布页](https://github.com/ayakacxy/dwi2cond-xp/releases/tag/v0.4.0)下载 wheel 后执行：
+在已有 SimNIBS 4.6.0 环境中安装（不改动原有依赖），可从 [v0.6.0 发布页](https://github.com/ayakacxy/dwi2cond-xp/releases/tag/v0.6.0)下载 wheel 后执行：
 
 ```bash
 conda activate simnibs
-python -m pip install --no-deps dwi2cond_xp-0.4.0-py3-none-any.whl
+python -m pip install --no-deps dwi2cond_xp-0.6.0-py3-none-any.whl
 python -c "import simnibs, dwi2cond_xp; assert simnibs.__version__ == '4.6.0'"
 python -m pip check
 ```
@@ -36,7 +36,7 @@ python -m venv .venv
 
 ### 开发与打包
 
-开发与发布工具通过 `.[test,release,viz]` 安装。开发过程中请运行 Ruff 与受影响模块的测试；修改文档时请检查链接、版本号和示例。完整数值校验命令为 `python scripts/run_coverage.py`，会运行单元测试及合成 TOPUP/EDDY/FNIRT CLI 流程，并检查 100% 语句覆盖率。
+开发与发布工具通过 `.[test,release,viz]` 安装。常用验证命令为 `pytest -m "not slow" -q`（快速回归）和 `pytest -q`（完整测试）；修改文档后执行 `scripts/check_markdown_links.py` 与 `scripts/verify_version.py`。如需生成测试覆盖率报告，可运行 `python scripts/run_coverage.py`。
 
 构建并校验发行包：
 
@@ -74,13 +74,13 @@ $env:MPLCONFIGDIR = "$workDir/cache/matplotlib"
 
 ## CPU 与可选 CUDA
 
-FNIRT Hessian 装配和 PPD 默认在 CPU 上运行，不依赖 CUDA 或 CuPy。开启 `--fnirt-device cuda` 需要 Numba CUDA、NVIDIA 驱动和兼容的 CUDA 工具包；开启 `--ppd-device cuda` 还需要兼容版本的 CuPy。这些可选依赖不会随基础包安装。
+FNIRT Hessian 装配、PCG 求解和 PPD 默认采用纯 Python + Numba CPU 后端，原生支持 Linux、macOS 与 Windows，不依赖 CUDA 或 CuPy。开启 `--fnirt-device cuda` 或 `--ppd-device cuda` 需要可用的 NVIDIA 驱动、兼容的 CUDA 工具包、Numba CUDA 与兼容版本的 CuPy；这些可选依赖不会随基础包安装。
 
-测试使用的参考 CUDA 环境为 Linux、NVIDIA RTX 2080 Ti、CUDA 12.8、Numba 0.64.0 与 CuPy 14.2.0。跨平台测试与 GPU 实测见[验证记录](VALIDATION.md)和[性能报告](BENCHMARKS.md)。
+`v0.6.0` 参考 CUDA 测试环境为 Linux、NVIDIA RTX 2080 Ti、CUDA 12.8、Numba 0.64.0 与 CuPy 14.2.0。数值与性能实测见[验证记录](VALIDATION.md)和[性能报告](BENCHMARKS.md)。
 
 ## 可选参考工具
 
-与上游工具的数值对照依赖本地安装的 FSL 6.0.4 和 SimNIBS 4.6.0。CI 不会下载 FSL，运行时也不需要 FSL；缺少这些工具时，对应参考测试会自动跳过。参考脚本摘要与测试样例见[FSL 参考说明](FSL_REFERENCE.md)。
+与上游工具的数值对照依赖本地安装的 FSL 6.0.4 和 SimNIBS 4.6.0。运行时不需要 FSL；缺少这些工具时，对应参考测试会自动跳过。参考脚本摘要与测试样例见[FSL 参考说明](FSL_REFERENCE.md)。
 
 ## 真实数据复现
 

@@ -16,10 +16,14 @@ from time import perf_counter
 from typing import Final
 
 import numpy as np
-from numba import get_num_threads, njit, prange, set_num_threads
-from scipy.sparse import csc_matrix
+from numba import njit, prange
+from scipy.sparse import bmat, csc_matrix, csr_matrix
 
-from dwi2cond_xp.core.runtime import set_available_numba_threads
+from dwi2cond_xp.core.runtime import numba_threads
+from .._spline_separable import (
+    build_separable_topup_pattern,
+    separable_topup_hessian_csr,
+)
 from dwi2cond_xp.core.orientation import validate_fsl_raw_sampling, write_fsl_reoriented
 
 
@@ -174,7 +178,78 @@ def _cubic_derivative_weight(distance: float) -> float:
     return 0.0
 
 
-@njit(cache=True, parallel=True)
+@njit(cache=True, inline="always", fastmath=False)
+def _sample_4x4x4_separable(
+    coefficients: np.ndarray,
+    coordinate_x: float,
+    coordinate_y: float,
+    coordinate_z: float,
+    source_nx: int,
+    source_ny: int,
+    source_nz: int,
+) -> tuple[float, float, float, float]:
+    """Precompute 1D cubic B-spline weights (12 evals vs 84) and contract separably."""
+
+    rounded_x = int(coordinate_x + 0.5)
+    rounded_y = int(coordinate_y + 0.5)
+    rounded_z = int(coordinate_z + 0.5)
+    start_x = rounded_x - (1 if rounded_x < coordinate_x else 2)
+    start_y = rounded_y - (1 if rounded_y < coordinate_y else 2)
+    start_z = rounded_z - (1 if rounded_z < coordinate_z else 2)
+    wx = np.empty(4, dtype=np.float64)
+    dwx = np.empty(4, dtype=np.float64)
+    wy = np.empty(4, dtype=np.float64)
+    dwy = np.empty(4, dtype=np.float64)
+    wz = np.empty(4, dtype=np.float64)
+    dwz = np.empty(4, dtype=np.float64)
+    ix = np.empty(4, dtype=np.int64)
+    iy = np.empty(4, dtype=np.int64)
+    iz = np.empty(4, dtype=np.int64)
+    for k in range(4):
+        tx = start_x + k
+        wx[k] = _cubic_weight(coordinate_x - tx)
+        dwx[k] = _cubic_derivative_weight(coordinate_x - tx)
+        ix[k] = tx % source_nx
+        ty = start_y + k
+        wy[k] = _cubic_weight(coordinate_y - ty)
+        dwy[k] = _cubic_derivative_weight(coordinate_y - ty)
+        iy[k] = ty % source_ny
+        tz = start_z + k
+        wz[k] = _cubic_weight(coordinate_z - tz)
+        dwz[k] = _cubic_derivative_weight(coordinate_z - tz)
+        iz[k] = tz % source_nz
+    value = 0.0
+    dx = 0.0
+    dy = 0.0
+    dz = 0.0
+    for oz in range(4):
+        kz = iz[oz]
+        wzv = wz[oz]
+        dwzv = dwz[oz]
+        vz = 0.0
+        dxz = 0.0
+        dyz = 0.0
+        for oy in range(4):
+            ky = iy[oy]
+            wyv = wy[oy]
+            dwyv = dwy[oy]
+            vy = 0.0
+            dxy = 0.0
+            for ox in range(4):
+                c = float(coefficients[ix[ox], ky, kz])
+                vy += c * wx[ox]
+                dxy += c * dwx[ox]
+            vz += vy * wyv
+            dxz += dxy * wyv
+            dyz += vy * dwyv
+        value += vz * wzv
+        dx += dxz * wzv
+        dy += dyz * wzv
+        dz += vz * dwzv
+    return value, dx, dy, dz
+
+
+@njit(cache=True, parallel=True, fastmath=False)
 def _sample_fsl_periodic_cubic(
     coefficients: np.ndarray,
     displacement: np.ndarray,
@@ -198,38 +273,15 @@ def _sample_fsl_periodic_cubic(
                     coordinate_x += displacement[x, y, z]
                 else:
                     coordinate_y += displacement[x, y, z]
-                rounded_x = int(coordinate_x + 0.5)
-                rounded_y = int(coordinate_y + 0.5)
-                rounded_z = int(coordinate_z + 0.5)
-                start_x = rounded_x - (1 if rounded_x < coordinate_x else 2)
-                start_y = rounded_y - (1 if rounded_y < coordinate_y else 2)
-                start_z = rounded_z - (1 if rounded_z < coordinate_z else 2)
-                value = 0.0
-                dx = 0.0
-                dy = 0.0
-                dz = 0.0
-                for offset_z in range(4):
-                    index_z = start_z + offset_z
-                    weight_z = _cubic_weight(coordinate_z - index_z)
-                    dweight_z = _cubic_derivative_weight(coordinate_z - index_z)
-                    wrapped_z = index_z % source_nz
-                    for offset_y in range(4):
-                        index_y = start_y + offset_y
-                        weight_y = _cubic_weight(coordinate_y - index_y)
-                        dweight_y = _cubic_derivative_weight(coordinate_y - index_y)
-                        wrapped_y = index_y % source_ny
-                        weight_zy = weight_z * weight_y
-                        for offset_x in range(4):
-                            index_x = start_x + offset_x
-                            weight_x = _cubic_weight(coordinate_x - index_x)
-                            dweight_x = _cubic_derivative_weight(coordinate_x - index_x)
-                            coefficient = coefficients[
-                                index_x % source_nx, wrapped_y, wrapped_z
-                            ]
-                            value += coefficient * weight_x * weight_zy
-                            dx += coefficient * dweight_x * weight_zy
-                            dy += coefficient * weight_x * dweight_y * weight_z
-                            dz += coefficient * weight_x * weight_y * dweight_z
+                value, dx, dy, dz = _sample_4x4x4_separable(
+                    coefficients,
+                    coordinate_x,
+                    coordinate_y,
+                    coordinate_z,
+                    source_nx,
+                    source_ny,
+                    source_nz,
+                )
                 values[x, y, z] = value
                 derivative_x[x, y, z] = dx
                 derivative_y[x, y, z] = dy
@@ -237,7 +289,7 @@ def _sample_fsl_periodic_cubic(
     return values, derivative_x, derivative_y, derivative_z
 
 
-@njit(cache=True, parallel=True, nogil=True)
+@njit(cache=True, parallel=True, nogil=True, fastmath=False)
 def _sample_fsl_periodic_cubic_affine(
     coefficients: np.ndarray,
     displacement: np.ndarray,
@@ -285,38 +337,15 @@ def _sample_fsl_periodic_cubic_affine(
                     valid = False
                 if not 0.0 <= coordinate_z <= source_nz - 1:
                     valid = False
-                rounded_x = int(coordinate_x + 0.5)
-                rounded_y = int(coordinate_y + 0.5)
-                rounded_z = int(coordinate_z + 0.5)
-                start_x = rounded_x - (1 if rounded_x < coordinate_x else 2)
-                start_y = rounded_y - (1 if rounded_y < coordinate_y else 2)
-                start_z = rounded_z - (1 if rounded_z < coordinate_z else 2)
-                value = 0.0
-                dx = 0.0
-                dy = 0.0
-                dz = 0.0
-                for offset_z in range(4):
-                    index_z = start_z + offset_z
-                    weight_z = _cubic_weight(coordinate_z - index_z)
-                    dweight_z = _cubic_derivative_weight(coordinate_z - index_z)
-                    wrapped_z = index_z % source_nz
-                    for offset_y in range(4):
-                        index_y = start_y + offset_y
-                        weight_y = _cubic_weight(coordinate_y - index_y)
-                        dweight_y = _cubic_derivative_weight(coordinate_y - index_y)
-                        wrapped_y = index_y % source_ny
-                        weight_zy = weight_z * weight_y
-                        for offset_x in range(4):
-                            index_x = start_x + offset_x
-                            weight_x = _cubic_weight(coordinate_x - index_x)
-                            dweight_x = _cubic_derivative_weight(coordinate_x - index_x)
-                            coefficient = coefficients[
-                                index_x % source_nx, wrapped_y, wrapped_z
-                            ]
-                            value += coefficient * weight_x * weight_zy
-                            dx += coefficient * dweight_x * weight_zy
-                            dy += coefficient * weight_x * dweight_y * weight_z
-                            dz += coefficient * weight_x * weight_y * dweight_z
+                value, dx, dy, dz = _sample_4x4x4_separable(
+                    coefficients,
+                    coordinate_x,
+                    coordinate_y,
+                    coordinate_z,
+                    source_nx,
+                    source_ny,
+                    source_nz,
+                )
                 values[x, y, z] = value
                 derivative_x[x, y, z] = dx
                 derivative_y[x, y, z] = dy
@@ -325,14 +354,14 @@ def _sample_fsl_periodic_cubic_affine(
     return values, derivative_x, derivative_y, derivative_z, mask
 
 
-@njit(cache=True, parallel=True, nogil=True)
+@njit(cache=True, parallel=True, nogil=True, fastmath=False)
 def _sample_fsl_periodic_cubic_affine_batch(
     coefficients: np.ndarray,
     displacements: np.ndarray,
     phase_axis: int,
     pull_matrices: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Sample independent scans in one dispatch with unchanged scan arithmetic."""
+    """Sample independent scans in one dispatch using separable 1D weights."""
 
     source_nx, source_ny, source_nz, scan_count = coefficients.shape
     nx, ny, nz, _ = displacements.shape
@@ -366,13 +395,9 @@ def _sample_fsl_periodic_cubic_affine_batch(
                     + pull_matrix[2, 3]
                 )
                 if phase_axis == 0:
-                    coordinate_x = (
-                        coordinate_x + displacements[x, y, z, scan_index]
-                    )
+                    coordinate_x += displacements[x, y, z, scan_index]
                 else:
-                    coordinate_y = (
-                        coordinate_y + displacements[x, y, z, scan_index]
-                    )
+                    coordinate_y += displacements[x, y, z, scan_index]
                 valid = True
                 if phase_axis != 0 and not 0.0 <= coordinate_x <= source_nx - 1:
                     valid = False
@@ -380,43 +405,15 @@ def _sample_fsl_periodic_cubic_affine_batch(
                     valid = False
                 if not 0.0 <= coordinate_z <= source_nz - 1:
                     valid = False
-                rounded_x = int(coordinate_x + 0.5)
-                rounded_y = int(coordinate_y + 0.5)
-                rounded_z = int(coordinate_z + 0.5)
-                start_x = rounded_x - (1 if rounded_x < coordinate_x else 2)
-                start_y = rounded_y - (1 if rounded_y < coordinate_y else 2)
-                start_z = rounded_z - (1 if rounded_z < coordinate_z else 2)
-                value = 0.0
-                dx = 0.0
-                dy = 0.0
-                dz = 0.0
-                for offset_z in range(4):
-                    index_z = start_z + offset_z
-                    weight_z = _cubic_weight(coordinate_z - index_z)
-                    dweight_z = _cubic_derivative_weight(coordinate_z - index_z)
-                    wrapped_z = index_z % source_nz
-                    for offset_y in range(4):
-                        index_y = start_y + offset_y
-                        weight_y = _cubic_weight(coordinate_y - index_y)
-                        dweight_y = _cubic_derivative_weight(coordinate_y - index_y)
-                        wrapped_y = index_y % source_ny
-                        weight_zy = weight_z * weight_y
-                        for offset_x in range(4):
-                            index_x = start_x + offset_x
-                            weight_x = _cubic_weight(coordinate_x - index_x)
-                            dweight_x = _cubic_derivative_weight(
-                                coordinate_x - index_x
-                            )
-                            coefficient = coefficients[
-                                index_x % source_nx,
-                                wrapped_y,
-                                wrapped_z,
-                                scan_index,
-                            ]
-                            value += coefficient * weight_x * weight_zy
-                            dx += coefficient * dweight_x * weight_zy
-                            dy += coefficient * weight_x * dweight_y * weight_z
-                            dz += coefficient * weight_x * weight_y * dweight_z
+                value, dx, dy, dz = _sample_4x4x4_separable(
+                    coefficients[..., scan_index],
+                    coordinate_x,
+                    coordinate_y,
+                    coordinate_z,
+                    source_nx,
+                    source_ny,
+                    source_nz,
+                )
                 values[x, y, z, scan_index] = value
                 derivative_x[x, y, z, scan_index] = dx
                 derivative_y[x, y, z, scan_index] = dy
@@ -814,7 +811,7 @@ def _expand_coefficients_fsl_order(
 
 @njit(cache=True)
 def _spline_row_support(basis: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
-    """保存每行非零支持的首尾，区间内部的零权重仍由原算术处理。"""
+    """Store first/last nonzero support indices per row while keeping interior zeros."""
 
     first = np.empty(basis.shape[0], dtype=np.int64)
     last = np.empty(basis.shape[0], dtype=np.int64)
@@ -837,7 +834,7 @@ def _expand_coefficients_fsl_order_voxel_parallel(
     basis_y: np.ndarray,
     basis_z: np.ndarray,
 ) -> np.ndarray:
-    """压缩恒零支持并按连续输出遍历，保留体素内的 FSL 系数规约。"""
+    """Compact zero-only support while traversing outputs contiguously."""
 
     nx = basis_x.shape[0]
     ny = basis_y.shape[0]
@@ -1051,7 +1048,7 @@ def _periodic_convolve_axis_fsl_order(
     for z in range(nz):
         for y in range(ny):
             for x in range(nx):
-                result = np.float32(0.0)
+                result = 0.0
                 for offset in range(-radius, radius + 1):
                     sample_x = x
                     sample_y = y
@@ -1062,11 +1059,10 @@ def _periodic_convolve_axis_fsl_order(
                         sample_y = (y + offset) % ny
                     else:
                         sample_z = (z + offset) % nz
-                    result = np.float32(
-                        result
-                        + values[sample_x, sample_y, sample_z] * kernel[offset + radius]
+                    result += float(values[sample_x, sample_y, sample_z]) * float(
+                        kernel[offset + radius]
                     )
-                output[x, y, z] = result
+                output[x, y, z] = np.float32(result)
     return output
 
 
@@ -1087,21 +1083,16 @@ def fsl_smooth_topup_scan(
         raise ValueError("voxel sizes must contain three positive finite values")
     if fwhm_mm == 0.0:
         return np.ascontiguousarray(values)
-    sigma_mm = np.float32(fwhm_mm / np.sqrt(8.0 * np.log(2.0)))
+    sigma_mm = float(fwhm_mm) / np.sqrt(8.0 * np.log(2.0))
     result = np.ascontiguousarray(values)
     for axis in range(3):
-        sigma = np.float32(sigma_mm / sizes[axis])
-        radius = int(np.float32(sigma - np.float32(0.001))) * 2 + 3
-        unnormalized = np.empty(2 * radius + 1, dtype=np.float32)
-        total = np.float32(0.0)
+        sigma = sigma_mm / float(sizes[axis])
+        radius = int(sigma - 0.001) * 2 + 3
+        kernel = np.empty(2 * radius + 1, dtype=np.float64)
+        denom = 2.0 * sigma * sigma
         for offset in range(-radius, radius + 1):
-            value = np.float32(
-                np.exp(-(offset * offset) / (2.0 * float(sigma * sigma)))
-            )
-            unnormalized[offset + radius] = value
-            total = np.float32(total + value)
-        kernel = unnormalized.astype(np.float64)
-        kernel *= 1.0 / float(total)
+            kernel[offset + radius] = np.exp(-(offset * offset) / denom)
+        kernel /= np.sum(kernel)
         result = _periodic_convolve_axis_fsl_order(result, kernel, axis)
     return result
 
@@ -1114,7 +1105,7 @@ def _spline_jte_fsl_order(
     basis_y: np.ndarray,
     basis_z: np.ndarray,
 ) -> np.ndarray:
-    """压缩支持域，但保持 FSL 体素规约与非有限值传播。"""
+    """Compact support bounds while preserving voxel reductions and non-finite propagation."""
 
     first_x, last_x = _spline_row_support(basis_x.T)
     first_y, last_y = _spline_row_support(basis_y.T)
@@ -1139,7 +1130,7 @@ def _spline_jte_fsl_order(
                 weight_zy = weight_z * basis_y[y, coefficient_y]
                 if weight_zy == 0.0:
                     continue
-                # 有非有限值时保留原全 x 扫描，维持 0*NaN/Inf 的原传播行为。
+                # Keep the full x scan when non-finite values exist to preserve 0*NaN/Inf propagation.
                 start_x = first_x[coefficient_x] if finite_image else 0
                 stop_x = last_x[coefficient_x] if finite_image else image.shape[0]
                 for x in range(start_x, stop_x):
@@ -1153,7 +1144,7 @@ def _spline_jte_fsl_order(
     return result
 
 
-@njit(cache=True, parallel=True)
+@njit(cache=True, parallel=True, fastmath=False)
 def _paired_spline_jte_fsl_order(
     direct_image: np.ndarray,
     derivative_image: np.ndarray,
@@ -1165,52 +1156,39 @@ def _paired_spline_jte_fsl_order(
     derivative_y: np.ndarray,
     derivative_z: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Apply both field-gradient spline transposes in one voxel traversal."""
+    """Apply both field-gradient spline transposes clipped to union support."""
 
     result_shape = (basis_x.shape[1], basis_y.shape[1], basis_z.shape[1])
     direct_result = np.zeros(result_shape, dtype=np.float64)
     derivative_result = np.zeros(result_shape, dtype=np.float64)
+    xb = _spline_union_support_bounds(basis_x, derivative_x)
+    yb = _spline_union_support_bounds(basis_y, derivative_y)
+    zb = _spline_union_support_bounds(basis_z, derivative_z)
     coefficient_x_count = result_shape[0]
     coefficient_y_count = result_shape[1]
     count = direct_result.size
     for coefficient in prange(count):
-        coefficient_x = coefficient % coefficient_x_count
-        coefficient_y = (coefficient // coefficient_x_count) % coefficient_y_count
-        coefficient_z = coefficient // (coefficient_x_count * coefficient_y_count)
+        cx = coefficient % coefficient_x_count
+        cy = (coefficient // coefficient_x_count) % coefficient_y_count
+        cz = coefficient // (coefficient_x_count * coefficient_y_count)
         direct_value = 0.0
         derivative_value = 0.0
-        for z in range(direct_image.shape[2]):
-            direct_weight_z = basis_z[z, coefficient_z]
-            derivative_weight_z = derivative_z[z, coefficient_z]
-            if direct_weight_z == 0.0 and derivative_weight_z == 0.0:
-                continue
-            for y in range(direct_image.shape[1]):
-                direct_weight_zy = direct_weight_z * basis_y[y, coefficient_y]
-                derivative_weight_zy = (
-                    derivative_weight_z * derivative_y[y, coefficient_y]
-                )
-                if direct_weight_zy == 0.0 and derivative_weight_zy == 0.0:
-                    continue
-                for x in range(direct_image.shape[0]):
+        for z in range(zb[cz, 0], zb[cz, 1]):
+            wz_b = basis_z[z, cz]
+            wz_d = derivative_z[z, cz]
+            for y in range(yb[cy, 0], yb[cy, 1]):
+                wzy_b = wz_b * basis_y[y, cy]
+                wzy_d = wz_d * derivative_y[y, cy]
+                for x in range(xb[cx, 0], xb[cx, 1]):
                     if mask[x, y, z]:
-                        direct_value += (
-                            basis_x[x, coefficient_x]
-                            * direct_weight_zy
-                            * float(direct_image[x, y, z])
-                        )
-                        derivative_value += (
-                            derivative_x[x, coefficient_x]
-                            * derivative_weight_zy
-                            * float(derivative_image[x, y, z])
-                        )
-        direct_result[coefficient_x, coefficient_y, coefficient_z] = direct_value
-        derivative_result[coefficient_x, coefficient_y, coefficient_z] = (
-            derivative_value
-        )
+                        direct_value += basis_x[x, cx] * wzy_b * float(direct_image[x, y, z])
+                        derivative_value += derivative_x[x, cx] * wzy_d * float(derivative_image[x, y, z])
+        direct_result[cx, cy, cz] = direct_value
+        derivative_result[cx, cy, cz] = derivative_value
     return direct_result, derivative_result
 
 
-@njit(cache=True, parallel=True)
+@njit(cache=True, parallel=True, fastmath=False)
 def _movement_interaction_jte_fsl_order(
     movement_derivatives: np.ndarray,
     alpha_difference: np.ndarray,
@@ -1223,7 +1201,7 @@ def _movement_interaction_jte_fsl_order(
     derivative_y: np.ndarray,
     derivative_z: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Accumulate independent movement-interaction columns in one traversal."""
+    """Accumulate movement-interaction columns clipped to union spline support."""
 
     coefficient_x_count = basis_x.shape[1]
     coefficient_y_count = basis_y.shape[1]
@@ -1231,49 +1209,34 @@ def _movement_interaction_jte_fsl_order(
     coefficient_count = (
         coefficient_x_count * coefficient_y_count * coefficient_z_count
     )
+    xb = _spline_union_support_bounds(basis_x, derivative_x)
+    yb = _spline_union_support_bounds(basis_y, derivative_y)
+    zb = _spline_union_support_bounds(basis_z, derivative_z)
     movement_count = movement_derivatives.shape[3]
     direct_result = np.zeros((coefficient_count, movement_count), dtype=np.float64)
     derivative_result = np.zeros_like(direct_result)
     for coefficient in prange(coefficient_count):
-        coefficient_x = coefficient % coefficient_x_count
-        coefficient_y = (coefficient // coefficient_x_count) % coefficient_y_count
-        coefficient_z = coefficient // (coefficient_x_count * coefficient_y_count)
+        cx = coefficient % coefficient_x_count
+        cy = (coefficient // coefficient_x_count) % coefficient_y_count
+        cz = coefficient // (coefficient_x_count * coefficient_y_count)
         direct_values = np.zeros(movement_count, dtype=np.float64)
         derivative_values = np.zeros(movement_count, dtype=np.float64)
-        for z in range(alpha_difference.shape[2]):
-            direct_weight_z = basis_z[z, coefficient_z]
-            derivative_weight_z = derivative_z[z, coefficient_z]
-            if direct_weight_z == 0.0 and derivative_weight_z == 0.0:
-                continue
-            for y in range(alpha_difference.shape[1]):
-                direct_weight_zy = direct_weight_z * basis_y[y, coefficient_y]
-                derivative_weight_zy = (
-                    derivative_weight_z * derivative_y[y, coefficient_y]
-                )
-                if direct_weight_zy == 0.0 and derivative_weight_zy == 0.0:
-                    continue
-                for x in range(alpha_difference.shape[0]):
+        for z in range(zb[cz, 0], zb[cz, 1]):
+            wz_b = basis_z[z, cz]
+            wz_d = derivative_z[z, cz]
+            for y in range(yb[cy, 0], yb[cy, 1]):
+                wzy_b = wz_b * basis_y[y, cy]
+                wzy_d = wz_d * derivative_y[y, cy]
+                for x in range(xb[cx, 0], xb[cx, 1]):
                     if mask[x, y, z]:
-                        direct_weight = basis_x[x, coefficient_x] * direct_weight_zy
-                        derivative_weight = (
-                            derivative_x[x, coefficient_x] * derivative_weight_zy
-                        )
-                        alpha_value = alpha_difference[x, y, z]
-                        axis_value = axis_difference[x, y, z]
+                        dw = basis_x[x, cx] * wzy_b
+                        ddw = derivative_x[x, cx] * wzy_d
+                        alpha_val = float(alpha_difference[x, y, z])
+                        axis_val = float(axis_difference[x, y, z])
                         for movement in range(movement_count):
-                            movement_value = movement_derivatives[x, y, z, movement]
-                            direct_image_value = np.float32(
-                                movement_value * alpha_value
-                            )
-                            derivative_image_value = np.float32(
-                                movement_value * axis_value
-                            )
-                            direct_values[movement] += direct_weight * float(
-                                direct_image_value
-                            )
-                            derivative_values[movement] += derivative_weight * float(
-                                derivative_image_value
-                            )
+                            mv = float(movement_derivatives[x, y, z, movement])
+                            direct_values[movement] += dw * (mv * alpha_val)
+                            derivative_values[movement] += ddw * (mv * axis_val)
         direct_result[coefficient] = direct_values
         derivative_result[coefficient] = derivative_values
     return direct_result, derivative_result
@@ -1316,80 +1279,6 @@ def _topup_ssd_fsl_order(
     return ssd
 
 
-@njit(cache=True, parallel=True)
-def _field_hessian_fsl_order(
-    alpha_squared: np.ndarray,
-    alpha_axis: np.ndarray,
-    axis_squared: np.ndarray,
-    basis_x: np.ndarray,
-    basis_y: np.ndarray,
-    basis_z: np.ndarray,
-    derivative_x: np.ndarray,
-    derivative_y: np.ndarray,
-    derivative_z: np.ndarray,
-    support_x: np.ndarray,
-    support_y: np.ndarray,
-    support_z: np.ndarray,
-    pair_left: np.ndarray,
-    pair_right: np.ndarray,
-) -> np.ndarray:
-    """Assemble the four FSL Gauss-Newton spline products in one pass."""
-
-    coefficient_x = basis_x.shape[1]
-    coefficient_y = basis_y.shape[1]
-    coefficient_z = basis_z.shape[1]
-    count = coefficient_x * coefficient_y * coefficient_z
-    result = np.zeros((count, count), dtype=np.float64)
-    for pair_index in prange(pair_left.size):
-        left = pair_left[pair_index]
-        right = pair_right[pair_index]
-        left_x = left % coefficient_x
-        left_y = (left // coefficient_x) % coefficient_y
-        left_z = left // (coefficient_x * coefficient_y)
-        right_x = right % coefficient_x
-        right_y = (right // coefficient_x) % coefficient_y
-        right_z = right // (coefficient_x * coefficient_y)
-        direct = 0.0
-        interaction = 0.0
-        transposed_interaction = 0.0
-        derivative = 0.0
-        z_start = max(support_z[left_z, 0], support_z[right_z, 0])
-        z_stop = min(support_z[left_z, 1], support_z[right_z, 1])
-        y_start = max(support_y[left_y, 0], support_y[right_y, 0])
-        y_stop = min(support_y[left_y, 1], support_y[right_y, 1])
-        x_start = max(support_x[left_x, 0], support_x[right_x, 0])
-        x_stop = min(support_x[left_x, 1], support_x[right_x, 1])
-        for z in range(z_start, z_stop):
-            left_bz = basis_z[z, left_z]
-            right_bz = basis_z[z, right_z]
-            left_dz = derivative_z[z, left_z]
-            right_dz = derivative_z[z, right_z]
-            if (left_bz == 0.0 and left_dz == 0.0) or (
-                right_bz == 0.0 and right_dz == 0.0
-            ):
-                continue
-            for y in range(y_start, y_stop):
-                left_by = basis_y[y, left_y]
-                right_by = basis_y[y, right_y]
-                left_dy = derivative_y[y, left_y]
-                right_dy = derivative_y[y, right_y]
-                if (left_by == 0.0 and left_dy == 0.0) or (
-                    right_by == 0.0 and right_dy == 0.0
-                ):
-                    continue
-                for x in range(x_start, x_stop):
-                    left_b = left_bz * left_by * basis_x[x, left_x]
-                    right_b = right_bz * right_by * basis_x[x, right_x]
-                    left_d = left_dz * left_dy * derivative_x[x, left_x]
-                    right_d = right_dz * right_dy * derivative_x[x, right_x]
-                    direct += left_b * alpha_squared[x, y, z] * right_b
-                    interaction += left_b * alpha_axis[x, y, z] * right_d
-                    transposed_interaction += left_d * alpha_axis[x, y, z] * right_b
-                    derivative += left_d * axis_squared[x, y, z] * right_d
-        result[left, right] = direct + interaction + transposed_interaction + derivative
-    return result
-
-
 @njit(cache=True)
 def _spline_union_support_bounds(
     basis: np.ndarray, derivative: np.ndarray
@@ -1410,119 +1299,6 @@ def _spline_union_support_bounds(
         bounds[coefficient, 0] = start
         bounds[coefficient, 1] = stop
     return bounds
-
-
-@lru_cache(maxsize=32)
-def _spline_hessian_workset(
-    field_shape: tuple[int, int, int],
-    knot_spacing: tuple[int, int, int],
-    phase_axis: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Cache independent nonzero Hessian elements and their spline supports."""
-
-    basis = tuple(
-        spline_design_matrix(field_shape[axis], knot_spacing[axis]) for axis in range(3)
-    )
-    derivative_basis = tuple(
-        spline_design_matrix(
-            field_shape[axis],
-            knot_spacing[axis],
-            derivative=1 if axis == phase_axis else 0,
-        )
-        for axis in range(3)
-    )
-    coefficient_shape = tuple(matrix.shape[1] for matrix in basis)
-    pair_left, pair_right = _spline_hessian_pairs(coefficient_shape)
-    supports = tuple(
-        _spline_union_support_bounds(basis[axis], derivative_basis[axis])
-        for axis in range(3)
-    )
-    for array in (*supports, pair_left, pair_right):
-        array.setflags(write=False)
-    return (*supports, pair_left, pair_right)
-
-
-@lru_cache(maxsize=64)
-def _balanced_spline_hessian_workset(
-    field_shape: tuple[int, int, int],
-    knot_spacing: tuple[int, int, int],
-    phase_axis: int,
-    workers: int,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """Distribute independent Hessian elements evenly across worker chunks."""
-
-    support_x, support_y, support_z, pair_left, pair_right = (
-        _spline_hessian_workset(field_shape, knot_spacing, phase_axis)
-    )
-    if workers <= 1:
-        return support_x, support_y, support_z, pair_left, pair_right
-    nx, ny, _nz = (support_x.shape[0], support_y.shape[0], support_z.shape[0])
-    left_x = pair_left % nx
-    left_y = (pair_left // nx) % ny
-    left_z = pair_left // (nx * ny)
-    right_x = pair_right % nx
-    right_y = (pair_right // nx) % ny
-    right_z = pair_right // (nx * ny)
-    overlap_x = np.minimum(support_x[left_x, 1], support_x[right_x, 1]) - np.maximum(
-        support_x[left_x, 0], support_x[right_x, 0]
-    )
-    overlap_y = np.minimum(support_y[left_y, 1], support_y[right_y, 1]) - np.maximum(
-        support_y[left_y, 0], support_y[right_y, 0]
-    )
-    overlap_z = np.minimum(support_z[left_z, 1], support_z[right_z, 1]) - np.maximum(
-        support_z[left_z, 0], support_z[right_z, 0]
-    )
-    work = overlap_x * overlap_y * overlap_z
-    descending = np.argsort(-work, kind="stable")
-    order = np.concatenate(tuple(descending[index::workers] for index in range(workers)))
-    balanced_left = np.ascontiguousarray(pair_left[order])
-    balanced_right = np.ascontiguousarray(pair_right[order])
-    balanced_left.setflags(write=False)
-    balanced_right.setflags(write=False)
-    return support_x, support_y, support_z, balanced_left, balanced_right
-
-
-@njit(cache=True)
-def _spline_hessian_pairs(
-    coefficient_shape: tuple[int, int, int],
-) -> tuple[np.ndarray, np.ndarray]:
-    """Build the ordered list of potentially overlapping coefficient pairs."""
-
-    pair_count = 0
-    for left_z in range(coefficient_shape[2]):
-        z_count = min(coefficient_shape[2], left_z + SPLINE_ORDER + 1) - max(
-            0, left_z - SPLINE_ORDER
-        )
-        for left_y in range(coefficient_shape[1]):
-            y_count = min(coefficient_shape[1], left_y + SPLINE_ORDER + 1) - max(
-                0, left_y - SPLINE_ORDER
-            )
-            for left_x in range(coefficient_shape[0]):
-                x_count = min(coefficient_shape[0], left_x + SPLINE_ORDER + 1) - max(
-                    0, left_x - SPLINE_ORDER
-                )
-                pair_count += x_count * y_count * z_count
-    pair_left = np.empty(pair_count, dtype=np.int64)
-    pair_right = np.empty(pair_count, dtype=np.int64)
-    output = 0
-    nx, ny, nz = coefficient_shape
-    for left in range(nx * ny * nz):
-        left_x = left % nx
-        left_y = (left // nx) % ny
-        left_z = left // (nx * ny)
-        for right_z in range(
-            max(0, left_z - SPLINE_ORDER), min(nz, left_z + SPLINE_ORDER + 1)
-        ):
-            for right_y in range(
-                max(0, left_y - SPLINE_ORDER), min(ny, left_y + SPLINE_ORDER + 1)
-            ):
-                for right_x in range(
-                    max(0, left_x - SPLINE_ORDER), min(nx, left_x + SPLINE_ORDER + 1)
-                ):
-                    pair_left[output] = left
-                    pair_right[output] = right_z * nx * ny + right_y * nx + right_x
-                    output += 1
-    return pair_left, pair_right
 
 
 class TopupFixedMovementObjective:
@@ -1615,24 +1391,16 @@ class TopupFixedMovementObjective:
             )
             for axis in range(3)
         )
-        self.hessian_workset = _balanced_spline_hessian_workset(
-            self.field_shape,
-            self.knot_spacing,
-            self.phase_axis,
-            get_num_threads(),
-        )
         self.regularization_hessian = bending_energy_hessian(
             self.field_shape, self.voxel_sizes_mm, self.knot_spacing
         )
         self._regularization_hessian_csr = self.regularization_hessian.tocsr()
-        voxel_grid = np.indices(self.field_shape, dtype=np.float64).reshape(3, -1)
-        self.homogeneous_grid = np.vstack(
-            (voxel_grid, np.ones((1, voxel_grid.shape[1]), dtype=np.float64))
+        self._separable_pattern = build_separable_topup_pattern(
+            self.basis, self.derivative_basis, self.phase_axis
         )
         self._state: TopupFixedMovementState | None = None
         self._regularization_parameters: np.ndarray | None = None
         self._regularization_product: np.ndarray | None = None
-        self._dense_regularization_hessian: np.ndarray | None = None
 
     @property
     def number_of_parameters(self) -> int:
@@ -1795,16 +1563,22 @@ class TopupFixedMovementObjective:
         )
         return result
 
-    def hessian(self, parameters: np.ndarray) -> np.ndarray:
-        """Return FSL's fixed-movement Gauss-Newton field Hessian."""
+    def hessian(self, parameters: np.ndarray) -> csr_matrix:
+        """Return the sparse symmetric Gauss-Newton field Hessian (CSR)."""
 
         state = self._evaluate(parameters)
-        alpha_squared = np.zeros(self.field_shape, dtype=np.float32)
+        alpha_squared = np.zeros(self.field_shape, dtype=np.float64)
         alpha_axis = np.zeros_like(alpha_squared)
         axis_squared = np.zeros_like(alpha_squared)
         for index in range(self.scans.shape[3]):
-            alpha_difference = state.mean_alpha - state.alpha[..., index]
-            axis_difference = state.mean_axis_term - state.axis_term[..., index]
+            alpha_difference = (
+                state.mean_alpha.astype(np.float64)
+                - state.alpha[..., index].astype(np.float64)
+            )
+            axis_difference = (
+                state.mean_axis_term.astype(np.float64)
+                - state.axis_term[..., index].astype(np.float64)
+            )
             alpha_squared += alpha_difference * alpha_difference
             alpha_axis += alpha_difference * axis_difference
             axis_squared += axis_difference * axis_difference
@@ -1813,30 +1587,16 @@ class TopupFixedMovementObjective:
         alpha_axis[~mask] = 0.0
         axis_squared[~mask] = 0.0
 
-        data_hessian = _field_hessian_fsl_order(
-            alpha_squared,
-            alpha_axis,
-            axis_squared,
-            *self.basis,
-            *self.derivative_basis,
-            *self.hessian_workset,
+        data_hessian = separable_topup_hessian_csr(
+            alpha_squared, alpha_axis, axis_squared, self._separable_pattern
         )
         valid_count = int(np.count_nonzero(state.joint_mask))
         scale = 2.0 / (valid_count * (self.scans.shape[3] - 1))
-        result = scale * data_hessian
-        if self._dense_regularization_hessian is None:
-            self._dense_regularization_hessian = self.regularization_hessian.toarray()
-        result += (
-            state.ssd * self.regularization_weight * self._dense_regularization_hessian
+        result = (
+            scale * data_hessian
+            + (state.ssd * self.regularization_weight) * self._regularization_hessian_csr
         )
-        return result
-
-
-@njit(cache=True)
-def _fsl_atan2_float32(y: np.float32, x: np.float32) -> np.float32:
-    """Use the scalar libm float path selected by FSL's C++ overload."""
-
-    return np.arctan2(y, x)
+        return result.tocsr()
 
 
 def _fsl_matrix_multiply_4x4(left: np.ndarray, right: np.ndarray) -> np.ndarray:
@@ -1954,27 +1714,15 @@ def _topup_matrix_to_movement_parameters(
     if values.shape != (4, 4) or not np.all(np.isfinite(values)):
         raise ValueError("matrix must be one finite 4x4 array")
 
-    # FSL's rotmat2euler stores every intermediate in float before writing the
-    # three angles into its double-precision NEWMAT output vector.
-    cy = np.float32(
-        np.sqrt(values[0, 0] * values[0, 0] + values[0, 1] * values[0, 1])
-    )
-    if cy < np.float32(1.0e-4):
-        cx = np.float32(values[1, 1])
-        sx = np.float32(-values[2, 1])
-        sy = np.float32(-values[0, 2])
-        rx = _fsl_atan2_float32(sx, cx)
-        ry = _fsl_atan2_float32(sy, np.float32(0.0))
-        rz = np.float32(0.0)
+    cy = float(np.hypot(values[0, 0], values[0, 1]))
+    if cy < 1.0e-4:
+        rx = float(np.arctan2(-values[2, 1], values[1, 1]))
+        ry = float(np.arctan2(-values[0, 2], 0.0))
+        rz = 0.0
     else:
-        cz = np.float32(values[0, 0] / cy)
-        sz = np.float32(values[0, 1] / cy)
-        cx = np.float32(values[2, 2] / cy)
-        sx = np.float32(values[1, 2] / cy)
-        sy = np.float32(-values[0, 2])
-        rx = _fsl_atan2_float32(sx, cx)
-        ry = _fsl_atan2_float32(sy, cy)
-        rz = _fsl_atan2_float32(sz, cz)
+        rx = float(np.arctan2(values[1, 2] / cy, values[2, 2] / cy))
+        ry = float(np.arctan2(-values[0, 2], cy))
+        rz = float(np.arctan2(values[0, 1] / cy, values[0, 0] / cy))
 
     movement = np.zeros(6, dtype=np.float64)
     movement[3:] = (rx, ry, rz)
@@ -2004,10 +1752,10 @@ def _cached_topup_movement_matrix(
         matrix = np.eye(4, dtype=np.float64)
         angles = np.zeros(3, dtype=np.float64)
         angles[axis] = angle
-        theta = np.float32(np.linalg.norm(angles))
-        if theta < np.float32(1.0e-8):
+        theta = float(np.linalg.norm(angles))
+        if theta < 1.0e-8:
             return matrix
-        first = angles / float(theta)
+        first = angles / theta
         second = np.asarray([-first[1], first[0], 0.0])
         if np.linalg.norm(second) <= 0.0:
             second = np.asarray([1.0, 0.0, 0.0])
@@ -2016,14 +1764,12 @@ def _cached_topup_movement_matrix(
         third /= np.linalg.norm(third)
         basis = np.column_stack((second, third, first))
         planar = np.eye(3, dtype=np.float64)
-        # FSL stores theta as float and resolves the float overloads of
-        # cos/sin before assigning the results into its double NEWMAT matrix.
-        cosine = np.float32(np.cos(theta))
-        sine = np.float32(np.sin(theta))
+        cosine = float(np.cos(theta))
+        sine = float(np.sin(theta))
         planar[0, 0] = cosine
-        planar[1, 1] = planar[0, 0]
+        planar[1, 1] = cosine
         planar[0, 1] = sine
-        planar[1, 0] = -planar[0, 1]
+        planar[1, 0] = -sine
         core = basis @ planar @ basis.T
         matrix[:3, :3] = core
         matrix[:3, 3] = (np.eye(3) - core) @ center
@@ -2272,18 +2018,14 @@ class TopupMovingObjective(TopupFixedMovementObjective):
                 masks[(*lower, index)] = 0
                 masks[(*upper, index)] = 0
 
+        delta_matrices = np.empty((5, 3, 4), dtype=np.float64)
         base_pull = _topup_target_pull_matrix(
             movement,
             self.scans.shape[:3],
             self.source_voxel_sizes_mm,
             self.voxel_sizes_mm,
         )
-        base_coordinates = (base_pull @ self.homogeneous_grid)[:3]
-        derivative_images = (
-            derivative_x[..., 1],
-            derivative_y[..., 1],
-            derivative_z[..., 1],
-        )
+        inv_tinies = np.empty(5, dtype=np.float64)
         for output_index, parameter_index in enumerate(self.movement_indices):
             tiny = 1.0e-4 if parameter_index < 3 else 1.0e-5
             perturbed = movement.copy()
@@ -2294,21 +2036,20 @@ class TopupMovingObjective(TopupFixedMovementObjective):
                 self.source_voxel_sizes_mm,
                 self.voxel_sizes_mm,
             )
-            coordinate_change = (
-                (perturbed_pull @ self.homogeneous_grid)[:3] - base_coordinates
-            ).reshape((3, *self.field_shape), order="C")
-            scale_factors = np.asarray(self.voxel_sizes_mm) / np.asarray(
-                self.source_voxel_sizes_mm
-            )
-            movement_derivative = np.asarray(
-                scale_factors[0] * coordinate_change[0] * derivative_images[0]
-                + scale_factors[1] * coordinate_change[1] * derivative_images[1]
-                + scale_factors[2] * coordinate_change[2] * derivative_images[2],
-                dtype=np.float32,
-            )
-            movement_derivative /= np.float32(tiny)
-            movement_derivative *= jacobians[..., 1]
-            movement_derivatives[..., output_index] = movement_derivative
+            delta_matrices[output_index] = perturbed_pull[:3] - base_pull[:3]
+            inv_tinies[output_index] = 1.0 / tiny
+        scale_factors = np.asarray(self.voxel_sizes_mm, dtype=np.float64) / np.asarray(
+            self.source_voxel_sizes_mm, dtype=np.float64
+        )
+        movement_derivatives = _fused_movement_derivatives(
+            derivative_x[..., 1],
+            derivative_y[..., 1],
+            derivative_z[..., 1],
+            jacobians[..., 1],
+            delta_matrices,
+            scale_factors,
+            inv_tinies,
+        )
 
         joint_mask = np.prod(masks, axis=3, dtype=np.uint8)
         mean = corrected_scans[..., 0].copy()
@@ -2385,37 +2126,37 @@ class TopupMovingObjective(TopupFixedMovementObjective):
             )
         return np.concatenate((field_gradient, movement_gradient))
 
-    def hessian(self, parameters: np.ndarray) -> np.ndarray:
-        """Return FSL's joint Gauss-Newton field/movement Hessian."""
+    def hessian(self, parameters: np.ndarray) -> csr_matrix:
+        """Return the sparse joint Gauss-Newton field/movement Hessian (CSR)."""
 
         state = self._evaluate_moving(parameters)
-        alpha_squared = np.zeros(self.field_shape, dtype=np.float32)
+        alpha_squared = np.zeros(self.field_shape, dtype=np.float64)
         alpha_axis = np.zeros_like(alpha_squared)
         axis_squared = np.zeros_like(alpha_squared)
         for index in range(2):
-            alpha_difference = state.mean_alpha - state.alpha[..., index]
-            axis_difference = state.mean_axis_term - state.axis_term[..., index]
+            alpha_difference = (
+                state.mean_alpha.astype(np.float64)
+                - state.alpha[..., index].astype(np.float64)
+            )
+            axis_difference = (
+                state.mean_axis_term.astype(np.float64)
+                - state.axis_term[..., index].astype(np.float64)
+            )
             alpha_squared += alpha_difference * alpha_difference
             alpha_axis += alpha_difference * axis_difference
             axis_squared += axis_difference * axis_difference
         mask = state.joint_mask.astype(bool)
-        for image in (alpha_squared, alpha_axis, axis_squared):
-            image[~mask] = 0.0
+        alpha_squared[~mask] = 0.0
+        alpha_axis[~mask] = 0.0
+        axis_squared[~mask] = 0.0
 
-        data_hessian = _field_hessian_fsl_order(
-            alpha_squared,
-            alpha_axis,
-            axis_squared,
-            *self.basis,
-            *self.derivative_basis,
-            *self.hessian_workset,
+        data_hessian = separable_topup_hessian_csr(
+            alpha_squared, alpha_axis, axis_squared, self._separable_pattern
         )
         valid_count = int(np.count_nonzero(state.joint_mask))
-        field_hessian = (2.0 / valid_count) * data_hessian
-        if self._dense_regularization_hessian is None:
-            self._dense_regularization_hessian = self.regularization_hessian.toarray()
-        field_hessian += (
-            state.ssd * self.regularization_weight * self._dense_regularization_hessian
+        field_hessian = (
+            (2.0 / valid_count) * data_hessian
+            + (state.ssd * self.regularization_weight) * self._regularization_hessian_csr
         )
 
         movement_hessian = np.empty((5, 5), dtype=np.float64)
@@ -2441,18 +2182,49 @@ class TopupMovingObjective(TopupFixedMovementObjective):
             *self.basis,
             *self.derivative_basis,
         )
-        interaction = (-2.0 / valid_count) * (direct_columns + derivative_columns)
-        result = np.block(
-            [[field_hessian, interaction], [interaction.T, movement_hessian]]
+        interaction = csr_matrix((-2.0 / valid_count) * (direct_columns + derivative_columns))
+        return bmat(
+            [[field_hessian, interaction], [interaction.T, csr_matrix(movement_hessian)]],
+            format="csr",
         )
-        return result
+
+
+@njit(cache=True, parallel=True, fastmath=False)
+def _fused_movement_derivatives(
+    deriv_x: np.ndarray,
+    deriv_y: np.ndarray,
+    deriv_z: np.ndarray,
+    jacobian: np.ndarray,
+    delta_matrices: np.ndarray,
+    scale_factors: np.ndarray,
+    inv_tinies: np.ndarray,
+) -> np.ndarray:
+    """Evaluate all 5 movement finite-difference derivatives in one fused pass."""
+
+    nx, ny, nz = deriv_x.shape
+    out = np.empty((nx, ny, nz, 5), dtype=np.float32)
+    sx, sy, sz = scale_factors[0], scale_factors[1], scale_factors[2]
+    for z in prange(nz):
+        for y in range(ny):
+            for x in range(nx):
+                gx = sx * float(deriv_x[x, y, z])
+                gy = sy * float(deriv_y[x, y, z])
+                gz = sz * float(deriv_z[x, y, z])
+                jac = float(jacobian[x, y, z])
+                for m in range(5):
+                    dm = delta_matrices[m]
+                    dx = dm[0, 0] * x + dm[0, 1] * y + dm[0, 2] * z + dm[0, 3]
+                    dy = dm[1, 0] * x + dm[1, 1] * y + dm[1, 2] * z + dm[1, 3]
+                    dz = dm[2, 0] * x + dm[2, 1] * y + dm[2, 2] * z + dm[2, 3]
+                    out[x, y, z, m] = (gx * dx + gy * dy + gz * dz) * inv_tinies[m] * jac
+    return out
 
 
 def fit_spline_coefficients(
     field_hz: np.ndarray,
     knot_spacing: tuple[int, int, int],
 ) -> np.ndarray:
-    """Fit FSL cubic coefficients to a dense field during level changes."""
+    """Fit FSL cubic coefficients to a dense field via separable BLAS GEMMs."""
 
     field = np.asarray(field_hz, dtype=np.float32)
     if field.ndim != 3 or not np.all(np.isfinite(field)):
@@ -2461,7 +2233,7 @@ def fit_spline_coefficients(
     result = field.astype(np.float64)
     for axis in range(3):
         design = spline_design_matrix(field.shape[axis], knot_spacing[axis])
-        stabilizer = np.zeros((field.shape[axis], coefficient_shape[axis]))
+        stabilizer = np.zeros((field.shape[axis], coefficient_shape[axis]), dtype=np.float64)
         stabilizer[0, 0] = 2.0
         stabilizer[0, 1] = -1.0
         stabilizer[0, -1] = -1.0
@@ -2469,12 +2241,11 @@ def fit_spline_coefficients(
         stabilizer[-1, -2] = -1.0
         stabilizer[-1, -1] = 2.0
         augmented = np.vstack((design, 0.005 * stabilizer))
-        projector = np.linalg.inv(augmented.T @ augmented) @ design.T
+        projector = np.linalg.solve(augmented.T @ augmented, design.T)
         moved = np.moveaxis(result, axis, 0)
-        output_shape = (coefficient_shape[axis], *moved.shape[1:])
-        converted = np.empty(output_shape, dtype=np.float64)
-        for index in np.ndindex(moved.shape[1:]):
-            converted[(slice(None), *index)] = projector @ moved[(slice(None), *index)]
+        converted = (projector @ moved.reshape(moved.shape[0], -1)).reshape(
+            (coefficient_shape[axis], *moved.shape[1:])
+        )
         result = np.moveaxis(converted, 0, axis)
     return result
 
@@ -2486,7 +2257,7 @@ def run_simnibs46_topup(
     *,
     progress: Callable[[int, str], None] | None = None,
 ) -> TopupRunResult:
-    """执行固定九层 TOPUP；输入图像和返回的样条、运动参数使用内部 radiological 坐标。"""
+    """Run the fixed nine-level TOPUP schedule on images in internal radiological layout."""
 
     from .topup_optimizer import (
         fsl_levenberg_marquardt,
@@ -2587,6 +2358,7 @@ def run_simnibs46_topup(
                 objective.gradient,
                 objective.hessian,
                 max_iterations=level.max_iterations,
+                _csr_hessian=True,
             )
         else:
             result = fsl_scaled_conjugate_gradient(
@@ -2642,7 +2414,7 @@ def run_topup_nifti(
     workers: int = 8,
     progress: Callable[[int, str], None] | None = None,
 ) -> dict[str, object]:
-    """转换 NIfTI 存储轴后执行 TOPUP，恢复空间输出并保存 FSL 可消费的内部样条参数。"""
+    """Reorient NIfTI storage axes, run TOPUP, restore spatial outputs, and save spline fields."""
 
     import nibabel as nib
 
@@ -2687,7 +2459,7 @@ def run_topup_nifti(
     voxel_sizes = tuple(float(value) for value in forward_image.header.get_zooms()[:3])
     radiological_flip = np.linalg.det(forward_image.affine[:3, :3]) > 0.0
     if radiological_flip:
-        # 采集参数和运动参数使用 FSL 内部坐标，图像进入核心前反射 x 轴。
+        # Acquisition and movement parameters use FSL internal coordinates; flip x before entering core.
         forward_internal = np.ascontiguousarray(forward[::-1])
         reverse_internal = np.ascontiguousarray(reverse[::-1])
     else:
@@ -2700,19 +2472,15 @@ def run_topup_nifti(
         dtype=np.float64,
     )
     started = perf_counter()
-    previous_workers = get_num_threads()
-    try:
-        set_available_numba_threads(workers)
+    with numba_threads(workers):
         result = run_simnibs46_topup(
             np.stack((forward_internal, reverse_internal), axis=3),
             rows,
             voxel_sizes,
             progress=progress,
         )
-    finally:
-        set_num_threads(previous_workers)
     algorithm_seconds = perf_counter() - started
-    # 场图和校正图像恢复 NIfTI 存储轴；样条系数及 movpar 保留内部坐标供 applytopup 使用。
+    # Restore fieldmap and corrected images to NIfTI storage; keep spline/movpar internal for applytopup.
     field_hz = result.field_hz[::-1] if radiological_flip else result.field_hz
     corrected_scans = (
         result.corrected_scans[::-1] if radiological_flip else result.corrected_scans

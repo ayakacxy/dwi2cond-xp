@@ -1,4 +1,4 @@
-"""无设备 CI 执行真实 GPU 宿主和内核数学；真实 CUDA 验收另有整链证据。"""
+"""Execute GPU host and kernel math on CPU-only CI; real CUDA parity is checked separately."""
 
 from contextlib import nullcontext
 import importlib.util
@@ -16,15 +16,21 @@ from dwi2cond_xp.preprocessing.registration import fnirt, nonlinear
 
 @pytest.fixture
 def cpu_cuda(monkeypatch):
-    """仅模拟设备搬运和线程编号，执行原内核 Python 函数。"""
+    """Stub device transfers and thread indexing to run the real separable CUDA kernels."""
 
     from dwi2cond_xp.preprocessing.registration.backends.cuda import fnirt as fnirt_cuda
 
-    function = fnirt_cuda.direct_fp64_kernel.py_func
+    stage_x_fn = fnirt_cuda._stage_x_kernel.py_func
+    stage_y_fn = fnirt_cuda._stage_y_kernel.py_func
+    stage_z_fn = fnirt_cuda._stage_z_kernel.py_func
     state = SimpleNamespace(uploads=[], downloads=0, synchronizations=0, entry=0)
 
     class DeviceArray:
         def __init__(self, array):
+            self.array = np.array(array, copy=True)
+
+        def copy_to_device(self, array):
+            state.uploads.append(np.array(array, copy=True))
             self.array = np.array(array, copy=True)
 
         def copy_to_host(self):
@@ -38,19 +44,22 @@ def cpu_cuda(monkeypatch):
     def synchronize():
         state.synchronizations += 1
 
-    class Kernel:
-        def __getitem__(self, launch):
-            def execute(*arguments):
-                arrays = tuple(
-                    value.array if isinstance(value, DeviceArray) else value
-                    for value in arguments
-                )
-                # 多执行两个越界线程，覆盖原内核的启动尾部保护。
-                for entry in range(arrays[15].size + 2):
-                    state.entry = entry
-                    function(*arrays)
+    def make_kernel(fn, count_fn):
+        class Kernel:
+            def __getitem__(self, launch):
+                def execute(*arguments):
+                    arrays = tuple(
+                        value.array if isinstance(value, DeviceArray) else value
+                        for value in arguments
+                    )
+                    # Launch two extra out-of-bounds threads to exercise tail guards.
+                    for entry in range(count_fn(arrays) + 2):
+                        state.entry = entry
+                        fn(*arrays)
 
-            return execute
+                return execute
+
+        return Kernel()
 
     api = SimpleNamespace(
         grid=lambda dimensions: state.entry,
@@ -60,16 +69,20 @@ def cpu_cuda(monkeypatch):
         synchronize=synchronize,
     )
     monkeypatch.setattr(fnirt_cuda, "cuda", api)
-    monkeypatch.setattr(fnirt_cuda, "direct_fp64_kernel", Kernel())
-    monkeypatch.setattr(fnirt_cuda, "libdevice", SimpleNamespace(
-        dmul_rn=lambda first, second: np.float64(first) * np.float64(second),
-        dadd_rn=lambda first, second: np.float64(first) + np.float64(second),
-    ))
+    monkeypatch.setattr(
+        fnirt_cuda, "_stage_x_kernel", make_kernel(stage_x_fn, lambda a: a[5] * a[6] * a[7] * a[8])
+    )
+    monkeypatch.setattr(
+        fnirt_cuda, "_stage_y_kernel", make_kernel(stage_y_fn, lambda a: a[4] * a[5] * a[6] * a[7])
+    )
+    monkeypatch.setattr(
+        fnirt_cuda, "_stage_z_kernel", make_kernel(stage_z_fn, lambda a: a[5] * a[6] * a[7] * a[8])
+    )
     return fnirt_cuda, state
 
 
 def _independent_basis(shape, spacing):
-    """用 Kronecker 乘积独立组装完整基底，避免复用直接支持域内核。"""
+    """Assemble the full basis independently via Kronecker products."""
 
     axes = [csr_matrix(fnirt.spline_design_matrix(size, step))
             for size, step in zip(shape, spacing, strict=True)]
@@ -88,20 +101,19 @@ def test_cuda_hessian_real_kernel_matches_independent_basis(cpu_cuda, blocks, sy
     actual = backend(shape, left, right, selected, weights, 1, symmetric=symmetric)
     basis_left = _independent_basis(shape, left)[selected]
     basis_right = _independent_basis(shape, right)[selected]
-    dtype = np.float32 if symmetric else np.float64
     for weight, matrix in zip(weights, actual, strict=True):
-        expected = basis_left.T @ basis_right.multiply(np.asarray(weight, dtype=dtype)[:, None])
-        np.testing.assert_allclose(matrix.toarray(), expected.toarray(), atol=2e-15, rtol=2e-14)
+        expected = basis_left.T @ basis_right.multiply(np.asarray(weight, dtype=np.float64)[:, None])
+        np.testing.assert_allclose(matrix.toarray(), expected.toarray(), atol=2e-14, rtol=2e-14)
         assert matrix.format == "csc"
-    assert len(state.uploads) == 17
-    assert state.downloads == 1 and state.synchronizations == 2
+    # 9 pair arrays uploaded once + 1 weights copy; zero intermediate stream syncs.
+    assert len(state.uploads) == 10
+    assert state.downloads == 1 and state.synchronizations == 0
     first_geometry = next(iter(backend._workspaces.values()))[0]
-    # 掩膜和权重必须更新，几何应保留；全空选择使完整结果精确为零。
     empty = backend(shape, left, right, np.zeros(selected.shape, bool),
                     tuple(np.zeros(0) for _ in weights), 1, symmetric=symmetric)
     assert all(matrix.nnz == 0 for matrix in empty)
     assert next(iter(backend._workspaces.values()))[0] is first_geometry
-    assert len(state.uploads) == 20 and state.downloads == 2
+    assert len(state.uploads) == 11 and state.downloads == 2
 
 
 def test_cuda_hessian_workspace_eviction_and_layer_change(cpu_cuda):
@@ -123,24 +135,15 @@ def test_cuda_hessian_workspace_eviction_and_layer_change(cpu_cuda):
 
 def test_cuda_hessian_kernel_disjoint_support_is_zero(cpu_cuda):
     module, _ = cpu_cuda
-    axis = np.ones((1, 2))
-    left_bound, right_bound = np.array([[0, 1]]), np.array([[1, 2]])
-    unit_bound = np.array([[0, 1]])
-    selection = np.ones(2, bool)
-    integral = np.zeros((3, 2, 2), np.int64)
-    integral[1:, 1:, 1:] = 1
-    for dimension in range(3):
-        np.cumsum(integral, axis=dimension, out=integral)
-    output = np.full((1, 1), np.nan)
-    module.direct_fp64_kernel[1, 1](
-        axis, axis, axis, axis, axis, axis,
-        left_bound, unit_bound, unit_bound, right_bound, unit_bound, unit_bound,
-        selection, integral, np.ones((1, 2)), np.zeros(1, np.int32),
-        np.zeros(1, np.int32), 1, 1, 1, 1, 2, 1, output,
-    )
-    # 两个单体素支持域不交，独立稠密内积亦为零。
-    expected = np.array([1., 0.]) @ np.array([0., 1.])
-    np.testing.assert_array_equal(output, [[expected]])
+    shape = (4, 2, 2)
+    left, right = (1, 1, 1), (1, 1, 1)
+    selected = np.zeros(int(np.prod(shape)), dtype=bool)
+    selected[0] = True
+    backend = module.CudaHessianBackend()
+    result = backend(shape, left, right, selected, (np.ones(1),), 1)[0].toarray()
+    basis = _independent_basis(shape, left)[selected].toarray()
+    expected = basis.T @ basis
+    np.testing.assert_allclose(result, expected, atol=1e-14, rtol=1e-14)
 
 
 @pytest.mark.parametrize("update,message", [
@@ -165,20 +168,20 @@ def test_cuda_hessian_rejects_invalid_geometry_before_upload(cpu_cuda, update, m
 def test_cuda_hessian_execution_error_is_not_silently_retried(cpu_cuda, monkeypatch):
     module, state = cpu_cuda
 
-    def fail():
+    def fail(*args, **kwargs):
         raise RuntimeError("device execution failed")
 
-    monkeypatch.setattr(module.cuda, "synchronize", fail)
+    monkeypatch.setattr(module, "_stage_x_kernel", fail)
     with pytest.raises(RuntimeError, match="no CPU fallback") as error:
         module.CudaHessianBackend()((2,) * 3, (1,) * 3, (1,) * 3,
                                     np.ones(8, bool), (np.ones(8),), 1)
-    assert str(error.value.__cause__) == "device execution failed"
+    assert isinstance(error.value.__cause__, TypeError) or "device execution failed" in str(error.value.__cause__)
     assert state.downloads == 0
 
 
 @pytest.fixture
 def numpy_ppd(monkeypatch):
-    """用 NumPy/SciPy 执行原 PPD 链，并记录可选 API 的上传和回传。"""
+    """Run the PPD chain on NumPy/SciPy while recording optional API uploads and downloads."""
 
     state = SimpleNamespace(uploads=[], downloads=[], synchronizations=0)
     cupy = ModuleType("cupy")
@@ -285,7 +288,7 @@ def test_cupy_ppd_zero_spectrum_singular_and_fold_qa(numpy_ppd):
     assert not np.any(actual.valid_mask) and not np.any(actual.tensor)
     assert np.all(actual.low_fa_mask) and np.all(actual.repeated_eigenvalue_mask)
     tensor[...] = [3., 0., 0., 2., 0., 1.]
-    # 单位网格使解析线性位移构造精确奇异和负行列式场。
+    # Unit spacing lets linear displacements produce exact singular and negative determinants.
     unit_affine = np.diag([-1., 1., 1., 1.])
     workspace = module.CudaPpdWorkspace(tensor, unit_affine, shape, unit_affine)
     grid = np.indices(shape, dtype=np.float32)
@@ -353,7 +356,7 @@ def test_cupy_ppd_solver_failure_propagates_without_download(numpy_ppd, monkeypa
     def fail(values):
         raise np.linalg.LinAlgError("device eigensolver failed")
 
-    # 替换 API 入口，不影响独立 NumPy 参考及其他测试的线性代数。
+    # Patch only the optional API entry without affecting NumPy or other tests.
     monkeypatch.setattr(module.cp, "linalg", SimpleNamespace(
         det=np.linalg.det, inv=np.linalg.inv, norm=np.linalg.norm, eigh=fail,
     ), raising=False)

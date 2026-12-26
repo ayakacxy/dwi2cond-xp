@@ -24,7 +24,7 @@ The tensor model fits `b=0` plus one nonzero shell. Standalone `fit-dti` support
 
 Fitting runs two weighted least-squares (WLS) passes, weighting positive signals by their squared intensity and nonpositive signals by `1`. The first pass estimates $`S_0`$; before the second logarithmic pass, signals are floored at `1%` of $`S_0`$ while keeping the weights fixed. Optional gradient-nonlinearity (`grad_dev`) volumes adjust local gradient directions and b-values voxel by voxel.
 
-Both passes reuse shared `float64` normal matrices. For tensors whose largest absolute component is at most `1e-8 mm²/s`, scale-invariant FA is recomputed via reference contractions to preserve numerical stability near zero. Outputs include the fitted tensor, FA, MD, MO, `L1`–`L3`, `V1`–`V3`, `S0`, SSE, and validity diagnostics.
+Both passes execute inside a single-pass register-level parallel Numba kernel (Cholesky with partial-pivoting LU fallback), reusing one strict `float64` 7×7 factorization per voxel and iterating across z-slabs in-process to avoid multiprocess duplication. Outputs include the fitted tensor, FA, MD, MO, `L1`–`L3`, `V1`–`V3`, `S0`, SSE, and validity diagnostics, using a shared inlined `float64` 3×3 cyclic Jacobi eigensolver.
 
 Two validity policies are available:
 
@@ -43,16 +43,16 @@ Sampling reads header `pixdim` independently of the world affine. Affine and den
 
 ### CPU execution and memory
 
-Raw preparation streams eligible `float32` gzip inputs once into a shared uncompressed working image. WLS reuses invariant matrices, and T1 affine and rigid QA registrations share a read-only image pyramid while keeping independent optimizers. Fine correlation-ratio levels use adaptive `float64` block statistics.
+The pipeline uses a unified two-tier precision design: `float32` volume storage and I/O paired with strict IEEE-754 `float64` computation (`fastmath=False`). Raw preparation streams eligible `float32` gzip inputs once into an uncompressed working image (`DWIforfit.nii`), and WLS runs in-process across z-slabs. T1 affine (12-DOF) and rigid QA (6-DOF) registrations share a read-only image pyramid and execute concurrently without global thread locks on TBB/OpenMP backends using inlined 1D flat `float64` trilinear interpolation.
 
-FNIRT reuses spline-support traversals and global projections, and stores the Levenberg–Marquardt working Hessian in CSR format for the CPU PCG solver while preserving iteration limits, damping, and stopping criteria. PPD and tensor decomposition run in bounded batches with boundary padding for finite differences. Final QA inspects saved outputs blockwise to avoid repeated full-volume reads, and atomic writes preserve the previous validated file if an I/O error occurs.
+FNIRT and TOPUP share an X→Y→Z separable 3D B-spline contraction engine. FNIRT builds a shared-index `int32` CSR block Hessian (`FnirtBlockHessianCpu`) with $`O(1)`$ scalar Levenberg–Marquardt damping updates, avoiding dense or `bmat` sparse assembly. PPD fuses trilinear sampling, finite-difference Jacobians, cyclic Jacobi eigendecomposition, and rotation into a single parallel kernel while skipping unused 5D Jacobian storage. Aggregate QA parallelizes dual-input statistics, and atomic writes preserve the previous validated file on I/O errors.
 
 ### Optional CUDA acceleration
 
-- `--fnirt-device cuda`: assembles spline Hessians with `float64` accumulation via Numba CUDA, reusing spline geometry within each level. LM updates and PCG remain on CPU; CuPy is not required.
-- `--ppd-device cuda`: uses CuPy to run batched tensor sampling, Jacobian computation, eigendecomposition, and rotation while keeping source tensors resident on the GPU. Sampling and displacement differences preserve `float32` checkpoints, with `float64` Jacobian and matrix math; derived maps and NIfTI I/O remain on CPU.
+- `--fnirt-device cuda`: assembles spline Hessians with coalesced three-stage separable `float64` Numba CUDA kernels and constructs a GPU-resident block operator (`FnirtBlockHessianCuda`), keeping gather, diagonal extraction, warp-per-row shared-memory SpMV, and the entire diagonal PCG loop on the GPU without 25M-nnz device-to-host copies.
+- `--ppd-device cuda`: fuses trilinear sampling, finite differences, cyclic Jacobi eigendecomposition, and PPD rotation into a single pure-Python `@cuda.jit(fastmath=False)` kernel with source tensors and displacement fields resident on the device across slabs, cutting peak VRAM sharply; derived maps and NIfTI I/O remain on CPU.
 
-Both options default to `cpu`. CUDA execution was verified on Linux with an RTX 2080 Ti, CuPy 14.2.0, and CUDA 12.8. Device choices are logged in stage parameters and QA, and requesting CUDA fails immediately if the backend cannot initialize. See [Benchmarks](BENCHMARKS.md) for measured timings.
+Both options default to `cpu` and use Numba CUDA with CuPy (tested on Linux with an RTX 2080 Ti, CUDA 12.8, Numba 0.64.0, and CuPy 14.2.0). Device choices are logged in stage parameters and QA, and requesting CUDA fails immediately if the backend cannot initialize instead of silently falling back to CPU. See [Benchmarks](BENCHMARKS.md) for measured timings.
 
 ## Workflow provenance and caching
 

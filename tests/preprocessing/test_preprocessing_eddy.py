@@ -121,6 +121,17 @@ def test_rotate_bvecs_matches_fsl_inverse_movement_contract() -> None:
     np.testing.assert_allclose(np.linalg.norm(rotated[:, 1]), 1.0)
 
 
+def test_predict_spherical_gp_rejects_out_of_range_target_indices() -> None:
+    bvecs = _fixture_directions(6)
+    gp = eddy.fit_spherical_gp_weights(bvecs, np.array([0.0, 0.0, -1.0]))
+    scans = np.ones((2, 2, 2, 6), dtype=np.float32)
+    with pytest.raises(ValueError, match="target_indices must be within"):
+        eddy.predict_spherical_gp(scans, gp, exclude_target=True, target_indices=[-1])
+    with pytest.raises(ValueError, match="target_indices must be within"):
+        eddy.predict_spherical_gp(scans, gp, target_indices=[0, 6])
+
+
+
 def test_dwi_location_reference_matches_relative_rigid_matrices() -> None:
     movements = np.asarray(
         (
@@ -463,7 +474,7 @@ def test_eddy_wrapper_reflects_scans_mask_and_field_only(
 def test_eddy_raw_bvec_reorientation_uses_original_input_basis(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, component_mode: str
 ) -> None:
-    # 输入存储轴为 A/L/S；FSL 原始 bvec 的 x/y 分量必须同步转换到标准存储轴。
+    # Input axes are A/L/S; raw FSL bvec x/y components must transform into standard storage.
     affine = np.asarray([[0, -2, 0, 0], [2, 0, 0, 0], [0, 0, 2.5, 0], [0, 0, 0, 1]], dtype=float)
     scans = np.ones((4, 5, 6, 4), dtype=np.float32)
     nib.save(nib.Nifti1Image(scans, affine), tmp_path / "dwi.nii.gz")

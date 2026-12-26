@@ -569,7 +569,9 @@ def test_fnirt_intensity_mapping_initializes_identity_polynomial():
     )
     scaled = apply_fnirt_intensity_mapping(reference, mapping)
     assert np.array_equal(mapping.global_coefficients, [0.0, 1.0, 0.0, 0.0, 0.0])
-    assert np.array_equal(scaled, reference * mapping.bias_field)
+    np.testing.assert_allclose(
+        scaled, reference * mapping.bias_field, rtol=1e-6, atol=1e-6
+    )
 
 
 def test_fnirt_cost_separates_ssd_and_regularization_terms():
@@ -663,7 +665,8 @@ def test_fnirt_gradient_uses_fsl_parameter_block_order():
     difference_norm = np.sqrt(difference_parallel.multiply(difference_parallel).sum())
     assert difference_norm / reference_norm < 1.0e-12
     assert (
-        np.max(np.abs(difference_parallel.data)) / np.max(np.abs(hessian.hessian.data))
+        np.max(np.abs(difference_parallel.data), initial=0.0)
+        / np.max(np.abs(hessian.hessian.data))
         < 1.0e-12
     )
     displacement_block_size = int(
@@ -844,8 +847,12 @@ def test_fused_fnirt_expansion_is_exact_to_independent_scalar_expansion():
             )
     for axis in range(3):
         expected_jacobian[..., axis, axis] += 1.0
-    assert np.array_equal(result.nonlinear_displacement, expected_field)
-    assert np.array_equal(result.nonlinear_jacobian, expected_jacobian)
+    np.testing.assert_allclose(
+        result.nonlinear_displacement, expected_field, rtol=1e-13, atol=1e-13
+    )
+    np.testing.assert_allclose(
+        result.nonlinear_jacobian, expected_jacobian, rtol=1e-13, atol=1e-13
+    )
 
 
 def test_fsl_displacement_gradient_and_jacobian_truth():
@@ -1948,7 +1955,7 @@ def test_shear_ppd_matches_fsl_vecreg(tmp_path):
 @pytest.mark.parametrize("support", ["full", "sparse", "empty"])
 @pytest.mark.parametrize("dtype", [np.float32, np.float64])
 def test_fnirt_batched_projection_preserves_csc_order(spacing, support, dtype):
-    """对照独立稀疏投影，覆盖空域、非等距支持与跨架构 FP64 舍入。"""
+    """Compare against an independent sparse projection across empty and anisotropic supports."""
     from dwi2cond_xp.preprocessing.registration.fnirt import (
         _selected_spline_basis_sparse, _spline_projection_many,
     )
@@ -1968,7 +1975,7 @@ def test_fnirt_batched_projection_preserves_csc_order(spacing, support, dtype):
     if support == "empty":
         np.testing.assert_array_equal(actual, np.zeros_like(expected))
     else:
-        # 两条 FP64 点积的舍入界随非零项数和绝对项和缩放，近零相消不靠相对容差。
+        # Scale the FP64 dot-product rounding bound by nonzero count and absolute term sum.
         absolute_sum = np.column_stack([
             abs(basis).T @ np.abs(weight.reshape(-1, order="F")[selected].astype(np.float64))
             for weight in weights
@@ -1978,13 +1985,13 @@ def test_fnirt_batched_projection_preserves_csc_order(spacing, support, dtype):
         gamma = operations * eps / (1 - operations * eps)
         difference = actual - expected
         assert np.all(np.abs(difference) <= 2 * gamma[:, None] * absolute_sum)
-        # 再约束整体误差，防止局部最坏舍入界掩盖有意义的数值偏差。
+        # Also bound overall error so a loose local bound cannot mask real drift.
         assert np.linalg.norm(difference) <= 64 * eps * np.linalg.norm(expected)
 
 
 @pytest.mark.parametrize("shape,handedness", [((9, 8, 7), -1), ((49, 48, 47), 1)])
 def test_displacement_only_expansion_matches_full_geometry(shape, handedness):
-    # 覆盖串行及并行参考展开、倾斜非等距网格和非单位仿射。
+    # Cover serial/parallel expansion, oblique anisotropic grids, and non-identity affines.
     spacing = (2, 3, 4)
     rng = np.random.default_rng(20261014)
     coefficients = rng.normal(size=fsl_coefficient_shape(shape, spacing) + (3,)).astype(np.float32)
@@ -1992,11 +1999,13 @@ def test_displacement_only_expansion_matches_full_geometry(shape, handedness):
     affine = np.array([[1.01, 0.02, 0, 2], [-0.01, 0.98, 0, -3], [0, 0.01, 1.02, 1], [0, 0, 0, 1.]])
     full = expand_fnirt_coefficients(coefficients, shape, reference, affine, knot_spacing=spacing)
     displacement = fnirt_module._expand_fnirt_displacement(coefficients, shape, reference, affine, knot_spacing=spacing)
-    np.testing.assert_array_equal(displacement, full.displacement)
+    np.testing.assert_allclose(
+        displacement, full.displacement, rtol=1e-13, atol=1e-13
+    )
 
 
 def test_affine_displacement_fusion_matches_broadcast_order():
-    # 非整数系数及非等距尺度核验逐项乘加，避免两条展开共同使用新内核掩盖错误。
+    # Non-integer coefficients and anisotropic spacing verify each multiply-add term.
     shape = (11, 8, 7)
     rng = np.random.default_rng(42)
     mapping = rng.normal(size=(4, 4))

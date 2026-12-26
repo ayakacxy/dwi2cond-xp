@@ -1,4 +1,4 @@
-"""核对配准的坐标、流式读取、预载竞态和失败边界。"""
+"""Verify registration coordinates, streaming reads, preload races, and failure boundaries."""
 
 from dataclasses import replace
 import gzip
@@ -147,7 +147,7 @@ def test_qa_preloaded_input_still_checks_dimensions(tmp_path):
 
 
 def _directory_alias(path, target):
-    # Windows junction 不需要 symlink 特权，两个平台都使用真实文件系统别名。
+    # Windows junctions avoid symlink privileges so both platforms test real filesystem aliases.
     if os.name == "nt":
         subprocess.run(["cmd", "/c", "mklink", "/J", str(path), str(target)],
                        check=True, capture_output=True)
@@ -199,7 +199,7 @@ def test_multichannel_sinc_keeps_channels_independent():
 
 
 def test_blocked_registration_selects_fine_evaluators(monkeypatch):
-    # 缩短已另行验证的搜索，只检查真实金字塔与评估器的策略接线。
+    # Shorten the separately validated search to test real pyramid and evaluator policy wiring.
     candidate = flirt._Candidate(1., np.eye(4))
     monkeypatch.setattr(flirt, "_search", lambda *args, **kwargs: ([candidate], [candidate], 1))
 

@@ -23,7 +23,7 @@ from dwi2cond_xp.cli import main
 
 @pytest.mark.parametrize("dtype,scaled", [("<f4", False), (">f4", False), ("<i2", True)])
 def test_streamed_dwi_means_match_proxy_and_validate_tail(tmp_path, monkeypatch, dtype, scaled):
-    """流式均值保留字节序、缩放回退、原累加顺序与 gzip 尾部检查。"""
+    """Streaming mean preserves endianness, scaling fallback, accumulation order, and gzip checks."""
     values = np.arange(3 * 4 * 2 * 5).reshape(3, 4, 2, 5).astype(dtype)
     header = nib.Nifti1Header(endianness=">" if dtype.startswith(">") else "<")
     header.set_data_dtype(dtype)
@@ -45,7 +45,7 @@ def test_streamed_dwi_means_match_proxy_and_validate_tail(tmp_path, monkeypatch,
         expected /= indices.size
         np.testing.assert_array_equal(actual, expected)
     if not scaled:
-        # 固定已验证的头，专门检查解码阶段而非 NiBabel 文件类型嗅探。
+        # Pin the validated header to test decoding directly rather than NiBabel sniffing.
         monkeypatch.setattr(qa.nib, "load", lambda *args, **kwargs: proxy_image)
         damaged = bytearray(path.read_bytes())
         damaged[-8] ^= 1
@@ -55,7 +55,7 @@ def test_streamed_dwi_means_match_proxy_and_validate_tail(tmp_path, monkeypatch,
 
 
 def test_streamed_dwi_rejects_nonfinite_last_volume(tmp_path):
-    """未被首卷检查覆盖的非有限值也必须拒绝。"""
+    """Non-finite values outside the first volume must also be rejected."""
     values = np.ones((2, 2, 2, 3), dtype=np.float32)
     values[-1, -1, -1, -1] = np.inf
     path = tmp_path / "invalid-dwi.nii.gz"
@@ -246,7 +246,7 @@ def test_build_pipeline_qa_marks_mode_specific_inputs_as_unavailable(
 def test_pipeline_qa_preserves_unpaired_optional_input_contract(
     tmp_path: Path, input_field: str,
 ) -> None:
-    """单项 overlay 不读取文件，缺配对的 raw FA/SSE 保留原错误。"""
+    """Single overlays skip reading while unpaired raw FA/SSE inputs retain their error."""
 
     core = _core_inputs(tmp_path)
     inputs = replace(core, **{input_field: tmp_path / "missing.nii.gz"})

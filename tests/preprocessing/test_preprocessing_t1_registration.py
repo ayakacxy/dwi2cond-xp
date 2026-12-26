@@ -150,7 +150,7 @@ def test_t1_registration_writes_complete_grid_and_qa(
 
 @pytest.mark.parametrize("difference", ["FA", "SSE", "geometry"])
 def test_t1_raw_qa_reuse_requires_equal_signals_and_sampling(tmp_path, monkeypatch, difference):
-    """任一原始信号或采样尺寸不同，均保留独立 6DOF 配准。"""
+    """Keep an independent 6-DOF registration whenever raw signals or spacing differ."""
 
     paths, _ = _fixture(tmp_path)
     raw_fa = tmp_path / "raw_fa.nii.gz"

@@ -1,4 +1,4 @@
-"""算法修复与数组优化新增入口的失败边界及独立数值对照。"""
+"""Failure boundaries and independent numerical checks for algorithm fixes and optimizations."""
 
 import json
 
@@ -11,7 +11,7 @@ from dwi2cond_xp.dti.nifti import _save_derived_maps
 from dwi2cond_xp.core import tensor as tensor_ops
 from dwi2cond_xp.preprocessing.distortion import eddy, fieldmap
 from dwi2cond_xp.preprocessing.workflows import legacy, nomoco
-from dwi2cond_xp.dti.fit import _reference_normal_equations, form_design_matrix
+from dwi2cond_xp.dti.fit import _normal_equations, form_design_matrix
 
 
 def test_literal_basis_rejects_linearly_dependent_nonzero_spatial_axes():
@@ -22,7 +22,7 @@ def test_literal_basis_rejects_linearly_dependent_nonzero_spatial_axes():
 
 
 def test_derived_map_private_executor_matches_serial_image_and_calibration(tmp_path):
-    """自建写出线程与串行输出保持完整图像及校准字段一致。"""
+    """Dedicated writer threads match serial output in image data and calibration headers."""
     reference = nib.Nifti1Image(np.ones((2, 3, 4)), np.diag([1.2, 2.3, 3.4, 1.0]))
     reference.set_qform(reference.affine, 1)
     reference.set_sform(reference.affine, 2)
@@ -67,7 +67,7 @@ def test_radiological_flip_rejects_invalid_spatial_geometry(affine):
 
 
 def test_nomoco_reordered_gradient_file_matches_explicit_basis_mapping(tmp_path):
-    """三轴循环重排后方向由两个 FSL 基底决定，检查落盘文件精度。"""
+    """After 3-axis permutation, orientation uses both FSL bases; verify saved file accuracy."""
     affine = np.eye(4)
     affine[:3, :3] = [[0, 0, 2], [3, 0, 0], [0, 4, 0]]
     source = tmp_path / "dwi.nii.gz"
@@ -86,7 +86,7 @@ def test_nomoco_reordered_gradient_file_matches_explicit_basis_mapping(tmp_path)
 
 
 def test_nomoco_reused_preparation_emits_progress_without_recomputing_b0(tmp_path, monkeypatch):
-    """复用准备数据仍报告所有阶段进度，并执行真实第二次拟合。"""
+    """Reusing prepared data still reports all stage progress and runs the second fit."""
     directions = np.array([
         [1, 0, 0], [0, 1, 0], [0, 0, 1], [1, 1, 0], [1, 0, 1],
         [0, 1, 1], [1, -1, 0], [1, 0, -1], [0, 1, -1],
@@ -136,13 +136,13 @@ def test_nomoco_reused_preparation_emits_progress_without_recomputing_b0(tmp_pat
     np.testing.assert_allclose(fitted, np.broadcast_to(tensor, fitted.shape), rtol=2e-6, atol=1e-10)
 
 
-def test_voxelwise_reference_normal_equations_match_explicit_weighted_products():
-    """每体素独立设计矩阵的规约与显式加权正规方程一致。"""
+def test_voxelwise_normal_equations_match_explicit_weighted_products():
+    """Per-voxel design normal equations match the explicit weighted reference formulation."""
     random = np.random.default_rng(43)
     design = random.normal(size=(3, 11, 7))
     weights = random.uniform(0.1, 2, size=(3, 11))
     signal = random.normal(size=(3, 11))
-    normal, rhs = _reference_normal_equations(design, weights, signal)
+    normal, rhs = _normal_equations(design, weights, signal)
     expected_normal = np.stack([row.T @ (weight[:, None] * row) for row, weight in zip(design, weights)])
     expected_rhs = np.stack([-row.T @ (weight * log) for row, weight, log in zip(design, weights, signal)])
     np.testing.assert_allclose(normal, expected_normal, rtol=2e-15, atol=1e-14)
@@ -150,23 +150,20 @@ def test_voxelwise_reference_normal_equations_match_explicit_weighted_products()
 
 
 @pytest.mark.parametrize("workers", [0, 1.5])
-@pytest.mark.parametrize("representation", ["matrix", "components"])
-def test_batched_eigensystem_rejects_invalid_worker_count(workers, representation):
+def test_batched_eigensystem_rejects_invalid_worker_count(workers):
     with pytest.raises(ValueError, match="positive integer"):
-        if representation == "matrix":
-            tensor_ops._eigh_batched(np.eye(3)[None], workers=workers)
-        else:
-            tensor_ops._eigh_tensor6_batched(np.ones((1, 6)), workers=workers)
+        tensor_ops._eigh_tensor6_batched(np.ones((1, 6)), workers=workers)
 
 
 @pytest.mark.parametrize("count,workers", [(3, 1), (100_001, 3)])
-def test_matrix_eigensystem_blocks_match_analytic_rotated_spectrum(count, workers):
-    """串行及跨块 LAPACK 保持谱和矩阵重建，含最后不完整片段。"""
+def test_tensor6_eigensystem_blocks_match_analytic_rotated_spectrum(count, workers):
+    """Serial and chunked LAPACK paths preserve spectra and reconstruction including tail chunks."""
     angle = 0.37
     basis = np.array([[np.cos(angle), -np.sin(angle), 0], [np.sin(angle), np.cos(angle), 0], [0, 0, 1]])
-    matrix = basis @ np.diag([1, 2, 4]) @ basis.T
-    matrices = np.broadcast_to(matrix, (count, 3, 3)).copy()
-    values, vectors = tensor_ops._eigh_batched(matrices, workers=workers)
-    np.testing.assert_allclose(values, np.broadcast_to([1, 2, 4], values.shape), rtol=2e-15, atol=2e-15)
+    matrix = basis @ np.diag([1.0, 2.0, 4.0]) @ basis.T
+    tensor6 = np.array([matrix[0, 0], matrix[0, 1], matrix[0, 2], matrix[1, 1], matrix[1, 2], matrix[2, 2]])
+    tensors = np.broadcast_to(tensor6, (count, 6)).copy()
+    values, vectors = tensor_ops._eigh_tensor6_batched(tensors, workers=workers)
+    np.testing.assert_allclose(values, np.broadcast_to([1.0, 2.0, 4.0], values.shape), rtol=2e-15, atol=2e-15)
     rebuilt = (vectors * values[:, None, :]) @ vectors.transpose(0, 2, 1)
-    np.testing.assert_allclose(rebuilt, matrices, rtol=2e-15, atol=2e-15)
+    np.testing.assert_allclose(rebuilt, np.broadcast_to(matrix, rebuilt.shape), rtol=2e-15, atol=2e-15)

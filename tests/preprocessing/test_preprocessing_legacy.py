@@ -341,8 +341,10 @@ def test_mcflirt_thin_volume_matches_fsl_fix2d_matrices(
 
 
 def test_resample_series_rotate_bvecs_and_save(tmp_path, monkeypatch) -> None:
+    from contextlib import nullcontext
+
     values = [_volume(1), _volume(2)]
-    monkeypatch.setattr(legacy, "set_available_numba_threads", lambda workers: workers)
+    monkeypatch.setattr(legacy, "numba_threads", lambda workers: nullcontext())
     monkeypatch.setattr(legacy, "fsl_matrix_to_world", lambda *_args: np.eye(4))
     monkeypatch.setattr(
         legacy,
@@ -531,7 +533,7 @@ def test_run_legacy_pipeline_contract(tmp_path, monkeypatch, bvec_mode, handedne
         assert (output / "DWIbvecs").read_bytes() == bvecs.read_bytes()
         assert report["interpolation"]["fieldmap_input"] == "raw-radians-per-second"
     else:
-        # 30°矩阵由 FSL producer 生成；旧 world-basis consumer 会把 y 分量反号。
+        # The 30-degree matrix comes from FSL; a world-basis consumer would negate y.
         original = np.loadtxt(bvecs)
         expected = motion[:3, :3] @ original
         np.testing.assert_allclose(np.loadtxt(output / "DWIbvecs"), expected, atol=1e-9)
@@ -620,3 +622,32 @@ def test_corrected_fieldmap_mask_requires_matching_grid(tmp_path: Path) -> None:
         legacy._replace_mask_with_corrected(
             bad_affine, reference, tmp_path / "affine-output.nii.gz"
         )
+
+
+def test_mcflirt_stage0_chains_initial_transforms_lazily(monkeypatch) -> None:
+    volume = np.repeat(_volume(1.0)[..., :1], 6, axis=2)
+    seen_initial: list[float] = []
+
+    def optimize(_fixed, _moving, _spacing, initial, *_args, **_kwargs):
+        seen_initial.append(float(initial[0, 3]))
+        updated = initial.copy()
+        updated[0, 3] += 2.0
+        return updated, 0.0, 1
+
+    monkeypatch.setattr(legacy, "_optimize_one_stage", optimize)
+    monkeypatch.setattr(
+        legacy,
+        "_intensity_center_scaled_mm",
+        lambda _values, _spacing: np.zeros(3),
+    )
+
+    legacy._register_mcflirt_series(
+        [volume, volume.copy(), volume.copy(), volume.copy()],
+        volume,
+        np.diag((2.0, 2.0, 2.0, 1.0)),
+        degrees_of_freedom=6,
+        workers=2,
+        stages_mm=(8.0,),
+    )
+    # Volumes 0->1->2 chain; last volume (3) keeps independent identity start.
+    assert seen_initial == [0.0, 2.0, 4.0, 0.0]

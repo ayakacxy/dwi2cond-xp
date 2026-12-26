@@ -20,7 +20,7 @@ SimNIBS 集成需要 4.6.0；FSL 仅用于可选的本地数值对照。
 
 ### 修改约定
 
-每个 Pull Request 聚焦一个改动。英文和中文指南同步更新，`docs/` 下保留的完整兼容副本也要同步。公开源码注释、docstring、CLI 帮助和错误信息使用英文。
+每个 Pull Request 聚焦一个改动。英文和中文指南同步更新。公开源码注释、docstring、CLI 帮助和错误信息使用英文。
 
 数值修改应说明影响哪个处理阶段，使用相同输入、参数和求解器设置进行比较，报告坐标约定、张量差异及相关 QA 结果。性能报告需说明硬件、线程数、缓存状态和计时范围，具体方法见[算法说明](METHODS.md)和[性能记录](BENCHMARKS.md)。
 
@@ -36,7 +36,7 @@ python scripts/verify_version.py
 git diff --check
 ```
 
-代码修改运行 Ruff 和相关测试；共享数值内核的修改还需要执行 `python scripts/run_coverage.py`。硬件相关修改应在对应设备上运行，无法执行的检查请在提交中注明。
+代码修改可在本地运行相关模块测试与快速回归（`pytest -m "not slow" -q`），涉及共享数值核或发版前的改动建议运行完整 `pytest -q`（需要覆盖率统计时可选运行 `python scripts/run_coverage.py`）。硬件相关修改应在对应设备上实测并记录结果。
 
 Pull Request 应说明问题、修改后的行为和检查方法，并在[更新记录](CHANGELOG.md)中补充用户可见的变化。
 
@@ -78,41 +78,56 @@ Pull Request 应说明问题、修改后的行为和检查方法，并在[更新
 
 ## 发布流程
 
-发布附件通过 GitHub 的 annotated 版本标签提供，标题直接使用版本号，如 `v0.4.0`。目前不发布到 PyPI。
+发布附件通过 GitHub Release 与 annotated 版本标签提供，标题直接使用版本号，如 `v0.6.0`。校验、构建与打包均在本地完成后发布。
 
 ### 准备
 
-1. 整理[更新记录](CHANGELOG.md)中对应版本的内容，同步版本元数据。
-2. 同步中英文和旧路径下的完整文档副本，检查示例、本地链接、图片和公式。
-3. 按改动范围执行检查。数值修改需要完整发布检查；纯文档修正检查源码不变性和安装包。
-4. 构建并检查分发文件：
+1. 在[更新记录](CHANGELOG.md)中补齐对应版本条目，并撰写对应的中英文发布说明（如 `RELEASE_NOTES_v0.6.0.md`）。
+2. 同步 `pyproject.toml`、`CITATION.cff` 及中英文文档，检查示例、本地链接、图片和公式。
+3. 运行本地检查与回归测试：
 
 ```bash
 python scripts/verify_version.py
 python scripts/check_markdown_links.py
 python scripts/verify_release.py --repository .
-python -m build --outdir .work/package/dist
-python -m twine check .work/package/dist/*
-check-wheel-contents .work/package/dist/*.whl
-python scripts/build_release_metadata.py --dist .work/package/dist
-python scripts/verify_release.py --dist .work/package/dist
+pytest -m "not slow" -q
 ```
 
-正常代码发布的最终提交应通过 Linux、macOS、Windows、打包和安全检查。完整数值检查为 `python scripts/run_coverage.py`，环境和依赖审计命令见[复现说明](REPRODUCIBILITY.md)。
+4. 在本地构建并校验分发文件（wheel、源码包、CycloneDX SBOM、`SHA256SUMS` 与双语发布正文）：
+
+```bash
+python -m build --outdir .work/package/dist
+python -m twine check .work/package/dist/*
+python scripts/build_release_metadata.py --dist .work/package/dist
+python scripts/verify_release.py --dist .work/package/dist
+python scripts/extract_release_notes.py --tag v0.6.0 \
+  --changelog docs/en/CHANGELOG.md \
+  --chinese-changelog docs/zh/CHANGELOG.md \
+  --output .work/package/release-notes-v0.6.0.md
+```
+
+完整测试和隔离缓存配置见[复现说明](REPRODUCIBILITY.md)。
 
 ### 发布
 
-从已验证提交创建 annotated 标签。发布工作流构建 wheel 和源码包，生成 CycloneDX SBOM 与校验文件，签发分发文件证明，并发布对应版本说明。更新记录必须包含该标签的非空章节。
+确认本地全部检查通过后，在已验证提交上创建 annotated 标签并推送，再通过本地 `gh` CLI 或 GitHub 网页上传分发文件并填入生成的双语发布正文：
 
-Release 正文使用一种语言，并链接到完整译文；标题使用版本号。发布到其他注册表需要单独配置。
+```bash
+git tag -a v0.6.0 -m "dwi2cond-xp v0.6.0"
+git push origin main --follow-tags
+gh release create v0.6.0 \
+  .work/package/dist/*.whl \
+  .work/package/dist/*.tar.gz \
+  .work/package/dist/*.json \
+  .work/package/dist/SHA256SUMS \
+  --title v0.6.0 \
+  --verify-tag \
+  --notes-file .work/package/release-notes-v0.6.0.md
+```
 
 ### 修正历史标签
 
-已发布标签通常保持固定。经授权修正时，先记录旧标签对象、提交、Release ID 和附件摘要，并在 `refs/tags/` 以外保留备份引用。
-
-文档修正应保持计算源码、依赖和测试不变，构建包含修正文档的包并验证后再替换附件。使用旧对象 ID 和 `--force-with-lease` 只更新指定标签，保留原附件及说明以便回退。
-
-同版本算法替换需要源码复核、数值回归和完整发布检查，版本说明应描述行为变化，不能作为纯文档修正处理。
+已发布标签通常保持固定。确需修正历史标签时，先记录旧标签对象与提交 ID，并在 `refs/tags/` 之外保留备份引用。文档修正应保持计算源码不变，重建并校验附件后再以 `--force-with-lease` 更新指定标签。
 
 ### 核对公开版本
 
@@ -121,8 +136,5 @@ Release 正文使用一种语言，并链接到完整译文；标题使用版本
 - 标签指向预期提交，Release 已公开；
 - 下载文件的 SHA-256 与 `SHA256SUMS` 及上传文件一致；
 - 包内源码、README 和文档与该提交对应；
-- 安装、导入、版本和 CLI 帮助正常；
-- 可用来源证明对应这些文件摘要及预期工作流；
-- 页面标题及翻译链接正确。
-
-在项目台账记录提交、附件摘要、检查结果和回退位置。重建安装包后需要新的来源证明，旧摘要的证明不适用于替换文件。
+- 在干净环境中安装、导入、版本和 CLI 帮助正常；
+- 页面标题及中英文文档链接正确。

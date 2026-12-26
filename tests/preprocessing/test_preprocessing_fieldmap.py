@@ -41,7 +41,7 @@ def test_gre_pipeline_propagates_image_handedness_to_both_warps(
     section[axis] = slice(3, 6)
     shift[tuple(section)] = 1.0
     dwell = .001
-    # FSL 的 -P 排除零值；非零背景确保去除中位数后保留局部一体素位移。
+    # FSL -P ignores zeros; nonzero background keeps the local 1-voxel shift after median removal.
     field = (shift + np.float32(1.0)) * np.float32(2.0 * np.pi / (shape[axis] * dwell))
     affine = np.diag([handedness * 2.0, 2.5, 3.0, 1.0])
     mask = np.ones(shape, dtype=np.uint8)

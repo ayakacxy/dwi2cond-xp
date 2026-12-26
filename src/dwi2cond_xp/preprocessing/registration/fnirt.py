@@ -8,11 +8,25 @@ from dataclasses import dataclass
 from functools import lru_cache
 from typing import Final
 
-import numpy as np
-from numba import get_num_threads, njit, prange, set_num_threads
-from scipy.sparse import bmat, csc_matrix, csr_matrix, hstack, kron, tril
+import math
 
-from dwi2cond_xp.core.runtime import set_available_numba_threads
+import numpy as np
+from numba import njit, prange
+from scipy.sparse import bmat, csc_matrix, csr_matrix, hstack, tril
+
+from dwi2cond_xp.core.runtime import numba_threads
+from .._spline_separable import (
+    FnirtBlockHessianCpu,
+    SeparableJtjPattern,
+    _gather_csr_values,
+    build_separable_jtj_pattern,
+    pack_selected_weights_xyzk,
+    separable_expand_displacement,
+    separable_expand_displacement_and_jacobian,
+    separable_jte_many,
+    separable_jtj_csr_blocks,
+    separable_jtj_pair_values,
+)
 from .fnirt_topology import fsl_constrain_topology, fsl_good_fft_size
 from ..distortion.topup import (
     _spline_jte_fsl_order,
@@ -39,7 +53,7 @@ class FnirtWarpExpansion:
     nonlinear_displacement: np.ndarray
     affine_displacement: np.ndarray
     displacement: np.ndarray
-    nonlinear_jacobian: np.ndarray
+    nonlinear_jacobian: np.ndarray | None
     nonlinear_jacobian_determinant: np.ndarray
     knot_spacing: tuple[int, int, int]
 
@@ -91,94 +105,78 @@ class FnirtWarpedMoving:
     mask: np.ndarray
 
 
-@njit(cache=True, inline="always")
+@njit(cache=True, inline="always", fastmath=False)
 def _sample_trilinear_fsl(
-    source: np.ndarray, x: np.float32, y: np.float32, z: np.float32
-) -> tuple[np.float32, np.float32, np.float32, np.float32]:
-    """Reproduce ``volume<float>::interp3partial`` with constant padding."""
+    source: np.ndarray, x: float, y: float, z: float
+) -> tuple[float, float, float, float]:
+    """Reproduce ``volume<float>::interp3partial`` with constant padding in float64."""
 
     ix = int(np.floor(x))
     iy = int(np.floor(y))
     iz = int(np.floor(z))
-    dx = np.float32(x - np.float32(ix))
-    dy = np.float32(y - np.float32(iy))
-    dz = np.float32(z - np.float32(iz))
-    neighbours = np.empty(8, dtype=np.float32)
-    output = 0
-    for ox in range(2):
-        for oy in range(2):
-            for oz in range(2):
-                sx, sy, sz = ix + ox, iy + oy, iz + oz
-                neighbours[output] = (
-                    source[sx, sy, sz]
-                    if 0 <= sx < source.shape[0]
-                    and 0 <= sy < source.shape[1]
-                    and 0 <= sz < source.shape[2]
-                    else np.float32(0.0)
-                )
-                output += 1
-    v000, v001, v010, v011, v100, v101, v110, v111 = neighbours
-    one_minus_z = np.float32(1.0 - dz)
-    one_minus_y = np.float32(1.0 - dy)
-    tmp11 = np.float32(one_minus_z * v000 + dz * v001)
-    tmp12 = np.float32(one_minus_z * v010 + dz * v011)
-    tmp13 = np.float32(one_minus_z * v100 + dz * v101)
-    tmp14 = np.float32(one_minus_z * v110 + dz * v111)
-    derivative_x = np.float32(
-        one_minus_y * np.float32(tmp13 - tmp11) + dy * np.float32(tmp14 - tmp12)
-    )
-    derivative_y = np.float32(
-        np.float32(1.0 - dx) * np.float32(tmp12 - tmp11)
-        + dx * np.float32(tmp14 - tmp13)
-    )
-    tmp11 = np.float32(one_minus_y * v000 + dy * v010)
-    tmp12 = np.float32(one_minus_y * v001 + dy * v011)
-    tmp13 = np.float32(one_minus_y * v100 + dy * v110)
-    tmp14 = np.float32(one_minus_y * v101 + dy * v111)
-    tmp21 = np.float32(np.float32(1.0 - dx) * tmp11 + dx * tmp13)
-    tmp22 = np.float32(np.float32(1.0 - dx) * tmp12 + dx * tmp14)
-    derivative_z = np.float32(tmp22 - tmp21)
-    value = np.float32(one_minus_z * tmp21 + dz * tmp22)
+    dx = x - float(ix)
+    dy = y - float(iy)
+    dz = z - float(iz)
+    nx, ny, nz = source.shape[0], source.shape[1], source.shape[2]
+    v000 = float(source[ix, iy, iz]) if (0 <= ix < nx and 0 <= iy < ny and 0 <= iz < nz) else 0.0
+    v001 = float(source[ix, iy, iz + 1]) if (0 <= ix < nx and 0 <= iy < ny and 0 <= iz + 1 < nz) else 0.0
+    v010 = float(source[ix, iy + 1, iz]) if (0 <= ix < nx and 0 <= iy + 1 < ny and 0 <= iz < nz) else 0.0
+    v011 = float(source[ix, iy + 1, iz + 1]) if (0 <= ix < nx and 0 <= iy + 1 < ny and 0 <= iz + 1 < nz) else 0.0
+    v100 = float(source[ix + 1, iy, iz]) if (0 <= ix + 1 < nx and 0 <= iy < ny and 0 <= iz < nz) else 0.0
+    v101 = float(source[ix + 1, iy, iz + 1]) if (0 <= ix + 1 < nx and 0 <= iy < ny and 0 <= iz + 1 < nz) else 0.0
+    v110 = float(source[ix + 1, iy + 1, iz]) if (0 <= ix + 1 < nx and 0 <= iy + 1 < ny and 0 <= iz < nz) else 0.0
+    v111 = float(source[ix + 1, iy + 1, iz + 1]) if (0 <= ix + 1 < nx and 0 <= iy + 1 < ny and 0 <= iz + 1 < nz) else 0.0
+    one_minus_z = 1.0 - dz
+    one_minus_y = 1.0 - dy
+    one_minus_x = 1.0 - dx
+    tmp11 = one_minus_z * v000 + dz * v001
+    tmp12 = one_minus_z * v010 + dz * v011
+    tmp13 = one_minus_z * v100 + dz * v101
+    tmp14 = one_minus_z * v110 + dz * v111
+    derivative_x = one_minus_y * (tmp13 - tmp11) + dy * (tmp14 - tmp12)
+    derivative_y = one_minus_x * (tmp12 - tmp11) + dx * (tmp14 - tmp13)
+    tmp11 = one_minus_y * v000 + dy * v010
+    tmp12 = one_minus_y * v001 + dy * v011
+    tmp13 = one_minus_y * v100 + dy * v110
+    tmp14 = one_minus_y * v101 + dy * v111
+    tmp21 = one_minus_x * tmp11 + dx * tmp13
+    tmp22 = one_minus_x * tmp12 + dx * tmp14
+    derivative_z = tmp22 - tmp21
+    value = one_minus_z * tmp21 + dz * tmp22
     return value, derivative_x, derivative_y, derivative_z
 
 
-@njit(cache=True, inline="always")
+@njit(cache=True, inline="always", fastmath=False)
 def _sample_trilinear_value_fsl(
-    source: np.ndarray, x: np.float32, y: np.float32, z: np.float32
-) -> np.float32:
-    """Reproduce ``q_tri_interpolation`` used by ``volume::interpolate``."""
+    source: np.ndarray, x: float, y: float, z: float
+) -> float:
+    """Reproduce ``q_tri_interpolation`` with constant padding in float64."""
 
     ix = int(np.floor(x))
     iy = int(np.floor(y))
     iz = int(np.floor(z))
-    dx = np.float32(x - np.float32(ix))
-    dy = np.float32(y - np.float32(iy))
-    dz = np.float32(z - np.float32(iz))
-    neighbours = np.empty(8, dtype=np.float32)
-    output = 0
-    for ox in range(2):
-        for oy in range(2):
-            for oz in range(2):
-                sx, sy, sz = ix + ox, iy + oy, iz + oz
-                neighbours[output] = (
-                    source[sx, sy, sz]
-                    if 0 <= sx < source.shape[0]
-                    and 0 <= sy < source.shape[1]
-                    and 0 <= sz < source.shape[2]
-                    else np.float32(0.0)
-                )
-                output += 1
-    v000, v001, v010, v011, v100, v101, v110, v111 = neighbours
-    temp1 = np.float32(np.float32(v100 - v000) * dx + v000)
-    temp2 = np.float32(np.float32(v101 - v001) * dx + v001)
-    temp3 = np.float32(np.float32(v110 - v010) * dx + v010)
-    temp4 = np.float32(np.float32(v111 - v011) * dx + v011)
-    temp5 = np.float32(np.float32(temp3 - temp1) * dy + temp1)
-    temp6 = np.float32(np.float32(temp4 - temp2) * dy + temp2)
-    return np.float32(np.float32(temp6 - temp5) * dz + temp5)
+    dx = x - float(ix)
+    dy = y - float(iy)
+    dz = z - float(iz)
+    nx, ny, nz = source.shape[0], source.shape[1], source.shape[2]
+    v000 = float(source[ix, iy, iz]) if (0 <= ix < nx and 0 <= iy < ny and 0 <= iz < nz) else 0.0
+    v001 = float(source[ix, iy, iz + 1]) if (0 <= ix < nx and 0 <= iy < ny and 0 <= iz + 1 < nz) else 0.0
+    v010 = float(source[ix, iy + 1, iz]) if (0 <= ix < nx and 0 <= iy + 1 < ny and 0 <= iz < nz) else 0.0
+    v011 = float(source[ix, iy + 1, iz + 1]) if (0 <= ix < nx and 0 <= iy + 1 < ny and 0 <= iz + 1 < nz) else 0.0
+    v100 = float(source[ix + 1, iy, iz]) if (0 <= ix + 1 < nx and 0 <= iy < ny and 0 <= iz < nz) else 0.0
+    v101 = float(source[ix + 1, iy, iz + 1]) if (0 <= ix + 1 < nx and 0 <= iy < ny and 0 <= iz + 1 < nz) else 0.0
+    v110 = float(source[ix + 1, iy + 1, iz]) if (0 <= ix + 1 < nx and 0 <= iy + 1 < ny and 0 <= iz < nz) else 0.0
+    v111 = float(source[ix + 1, iy + 1, iz + 1]) if (0 <= ix + 1 < nx and 0 <= iy + 1 < ny and 0 <= iz + 1 < nz) else 0.0
+    temp1 = (v100 - v000) * dx + v000
+    temp2 = (v101 - v001) * dx + v001
+    temp3 = (v110 - v010) * dx + v010
+    temp4 = (v111 - v011) * dx + v011
+    temp5 = (temp3 - temp1) * dy + temp1
+    temp6 = (temp4 - temp2) * dy + temp2
+    return (temp6 - temp5) * dz + temp5
 
 
-@njit(cache=True, parallel=True)
+@njit(cache=True, parallel=True, fastmath=False)
 def _warp_fnirt_fsl_order(
     moving: np.ndarray,
     moving_mask: np.ndarray,
@@ -188,7 +186,7 @@ def _warp_fnirt_fsl_order(
     displacement: np.ndarray,
     calculate_derivatives: bool,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """并行独立体素并按连续输出访问，保留每体素的 FSL 插值算术。"""
+    """Warp independent voxels in parallel using float64 coordinate and interpolation math."""
 
     nx, ny, nz = reference_mask.shape
     values = np.empty((nx, ny, nz), dtype=np.float32)
@@ -197,111 +195,46 @@ def _warp_fnirt_fsl_order(
     data_mask = np.empty((nx, ny, nz), dtype=np.bool_)
     warped_mask = np.empty((nx, ny, nz), dtype=np.bool_)
     total_mask = np.empty((nx, ny, nz), dtype=np.bool_)
+    i00, i01, i02, i03 = float(inverse_affine_sampling[0, 0]), float(inverse_affine_sampling[0, 1]), float(inverse_affine_sampling[0, 2]), float(inverse_affine_sampling[0, 3])
+    i10, i11, i12, i13 = float(inverse_affine_sampling[1, 0]), float(inverse_affine_sampling[1, 1]), float(inverse_affine_sampling[1, 2]), float(inverse_affine_sampling[1, 3])
+    i20, i21, i22, i23 = float(inverse_affine_sampling[2, 0]), float(inverse_affine_sampling[2, 1]), float(inverse_affine_sampling[2, 2]), float(inverse_affine_sampling[2, 3])
+    m00, m01, m02, m03 = float(moving_mm_to_voxel[0, 0]), float(moving_mm_to_voxel[0, 1]), float(moving_mm_to_voxel[0, 2]), float(moving_mm_to_voxel[0, 3])
+    m10, m11, m12, m13 = float(moving_mm_to_voxel[1, 0]), float(moving_mm_to_voxel[1, 1]), float(moving_mm_to_voxel[1, 2]), float(moving_mm_to_voxel[1, 3])
+    m20, m21, m22, m23 = float(moving_mm_to_voxel[2, 0]), float(moving_mm_to_voxel[2, 1]), float(moving_mm_to_voxel[2, 2]), float(moving_mm_to_voxel[2, 3])
+    tolerance = 1.0e-8
+    max_x = moving.shape[0] - 1
+    max_y = moving.shape[1] - 1
+    max_z = moving.shape[2] - 1
     for x in prange(nx):
+        fx = float(x)
         for y in range(ny):
+            fy = float(y)
             for z in range(nz):
-                float_x = np.float32(x)
-                float_y = np.float32(y)
-                float_z = np.float32(z)
-                o1 = np.float32(
-                    np.float32(
-                        np.float32(
-                            inverse_affine_sampling[0, 0] * float_x
-                            + inverse_affine_sampling[0, 1] * float_y
-                        )
-                        + inverse_affine_sampling[0, 2] * float_z
-                    )
-                    + inverse_affine_sampling[0, 3]
-                )
-                o2 = np.float32(
-                    np.float32(
-                        np.float32(
-                            inverse_affine_sampling[1, 0] * float_x
-                            + inverse_affine_sampling[1, 1] * float_y
-                        )
-                        + inverse_affine_sampling[1, 2] * float_z
-                    )
-                    + inverse_affine_sampling[1, 3]
-                )
-                o3 = np.float32(
-                    np.float32(
-                        np.float32(
-                            inverse_affine_sampling[2, 0] * float_x
-                            + inverse_affine_sampling[2, 1] * float_y
-                        )
-                        + inverse_affine_sampling[2, 2] * float_z
-                    )
-                    + inverse_affine_sampling[2, 3]
-                )
-                o1 = np.float32(o1 + displacement[x, y, z, 0])
-                o2 = np.float32(o2 + displacement[x, y, z, 1])
-                o3 = np.float32(o3 + displacement[x, y, z, 2])
-                c1 = np.float32(
-                    np.float32(
-                        np.float32(
-                            moving_mm_to_voxel[0, 0] * o1
-                            + moving_mm_to_voxel[0, 1] * o2
-                        )
-                        + moving_mm_to_voxel[0, 2] * o3
-                    )
-                    + moving_mm_to_voxel[0, 3]
-                )
-                c2 = np.float32(
-                    np.float32(
-                        np.float32(
-                            moving_mm_to_voxel[1, 0] * o1
-                            + moving_mm_to_voxel[1, 1] * o2
-                        )
-                        + moving_mm_to_voxel[1, 2] * o3
-                    )
-                    + moving_mm_to_voxel[1, 3]
-                )
-                c3 = np.float32(
-                    np.float32(
-                        np.float32(
-                            moving_mm_to_voxel[2, 0] * o1
-                            + moving_mm_to_voxel[2, 1] * o2
-                        )
-                        + moving_mm_to_voxel[2, 2] * o3
-                    )
-                    + moving_mm_to_voxel[2, 3]
-                )
-                coordinates[0, x, y, z] = c1
-                coordinates[1, x, y, z] = c2
-                coordinates[2, x, y, z] = c3
+                fz = float(z)
+                o1 = i00 * fx + i01 * fy + i02 * fz + i03 + float(displacement[x, y, z, 0])
+                o2 = i10 * fx + i11 * fy + i12 * fz + i13 + float(displacement[x, y, z, 1])
+                o3 = i20 * fx + i21 * fy + i22 * fz + i23 + float(displacement[x, y, z, 2])
+                c1 = m00 * o1 + m01 * o2 + m02 * o3 + m03
+                c2 = m10 * o1 + m11 * o2 + m12 * o3 + m13
+                c3 = m20 * o1 + m21 * o2 + m22 * o3 + m23
+                coordinates[0, x, y, z] = np.float32(c1)
+                coordinates[1, x, y, z] = np.float32(c2)
+                coordinates[2, x, y, z] = np.float32(c3)
                 if calculate_derivatives:
                     value, dx, dy, dz = _sample_trilinear_fsl(moving, c1, c2, c3)
-                    values[x, y, z] = value
-                    derivatives[x, y, z, 0] = np.float32(
-                        np.float32(
-                            np.float32(dx * moving_mm_to_voxel[0, 0])
-                            + np.float32(dy * moving_mm_to_voxel[1, 0])
-                        )
-                        + np.float32(dz * moving_mm_to_voxel[2, 0])
-                    )
-                    derivatives[x, y, z, 1] = np.float32(
-                        np.float32(
-                            np.float32(dx * moving_mm_to_voxel[0, 1])
-                            + np.float32(dy * moving_mm_to_voxel[1, 1])
-                        )
-                        + np.float32(dz * moving_mm_to_voxel[2, 1])
-                    )
-                    derivatives[x, y, z, 2] = np.float32(
-                        np.float32(
-                            np.float32(dx * moving_mm_to_voxel[0, 2])
-                            + np.float32(dy * moving_mm_to_voxel[1, 2])
-                        )
-                        + np.float32(dz * moving_mm_to_voxel[2, 2])
-                    )
+                    values[x, y, z] = np.float32(value)
+                    derivatives[x, y, z, 0] = np.float32(dx * m00 + dy * m10 + dz * m20)
+                    derivatives[x, y, z, 1] = np.float32(dx * m01 + dy * m11 + dz * m21)
+                    derivatives[x, y, z, 2] = np.float32(dx * m02 + dy * m12 + dz * m22)
                 else:
-                    values[x, y, z] = _sample_trilinear_value_fsl(moving, c1, c2, c3)
-                    derivatives[x, y, z, 0] = np.float32(0.0)
-                    derivatives[x, y, z, 1] = np.float32(0.0)
-                    derivatives[x, y, z, 2] = np.float32(0.0)
+                    values[x, y, z] = np.float32(_sample_trilinear_value_fsl(moving, c1, c2, c3))
+                    derivatives[x, y, z, 0] = 0.0
+                    derivatives[x, y, z, 1] = 0.0
+                    derivatives[x, y, z, 2] = 0.0
                 inside = (
-                    0.0 <= c1 <= moving.shape[0] - 1
-                    and 0.0 <= c2 <= moving.shape[1] - 1
-                    and 0.0 <= c3 <= moving.shape[2] - 1
+                    -tolerance <= c1 <= max_x + tolerance
+                    and -tolerance <= c2 <= max_y + tolerance
+                    and -tolerance <= c3 <= max_z + tolerance
                 )
                 data_mask[x, y, z] = inside
                 sampled_mask = _sample_trilinear_value_fsl(moving_mask, c1, c2, c3)
@@ -343,6 +276,7 @@ class FnirtGradientEvaluation:
     bias_gradient: np.ndarray
     global_gradient: np.ndarray
     cost: FnirtCostEvaluation
+    weighted_reference: np.ndarray | None = None
 
 
 @dataclass(frozen=True)
@@ -394,46 +328,59 @@ SIMNIBS46_FNIRT_LEVELS: Final[tuple[FnirtLevel, ...]] = tuple(
 )
 
 
-@njit(cache=True)
+@njit(cache=True, parallel=True, fastmath=False)
 def _spm_like_mean_fsl_order(values: np.ndarray) -> float:
-    """Accumulate x-fastest in the two passes used by FSL."""
+    """Compute FSL's two-pass foreground mean in parallel float64."""
 
     nx, ny, nz = values.shape
-    mean = 0.0
-    for z in range(nz):
+    slice_sums = np.zeros(nz, dtype=np.float64)
+    for z in prange(nz):
+        s = 0.0
         for y in range(ny):
             for x in range(nx):
-                mean += values[x, y, z]
-    mean /= nx * ny * nz
+                s += float(values[x, y, z])
+        slice_sums[z] = s
+    total = 0.0
+    for z in range(nz):
+        total += slice_sums[z]
+    mean = total / (nx * ny * nz)
     threshold = 0.125 * mean
-    mean = 0.0
-    count = 0
-    for z in range(nz):
+    slice_counts = np.zeros(nz, dtype=np.int64)
+    for z in prange(nz):
+        s = 0.0
+        c = 0
         for y in range(ny):
             for x in range(nx):
-                if values[x, y, z] > threshold:
-                    mean += values[x, y, z]
-                    count += 1
-    return mean / count if count else np.nan
+                v = float(values[x, y, z])
+                if v > threshold:
+                    s += v
+                    c += 1
+        slice_sums[z] = s
+        slice_counts[z] = c
+    fg_sum = 0.0
+    fg_count = 0
+    for z in range(nz):
+        fg_sum += slice_sums[z]
+        fg_count += slice_counts[z]
+    return fg_sum / fg_count if fg_count else np.nan
 
 
 def _fsl_smooth_kernel(sigma_voxels: float) -> np.ndarray:
-    """Build ``newimage::gaussian_kernel1D`` with its float accumulators."""
+    """Build ``newimage::gaussian_kernel1D`` in float64."""
 
     radius = int(sigma_voxels - 0.001) * 2 + 3
     values = np.empty(2 * radius + 1, dtype=np.float64)
-    total = np.float32(0.0)
-    sigma = np.float32(sigma_voxels)
+    total = 0.0
+    sigma = float(sigma_voxels)
+    denom = 2.0 * sigma * sigma
     for output, offset in enumerate(range(-radius, radius + 1)):
-        if sigma > np.float32(1e-6):
-            value = np.float32(
-                np.exp(-(offset * offset) / (2.0 * float(sigma) * float(sigma)))
-            )
+        if sigma > 1e-6:
+            value = math.exp(-(offset * offset) / denom)
         else:
-            value = np.float32(1.0 if offset == 0 else 0.0)
+            value = 1.0 if offset == 0 else 0.0
         values[output] = value
-        total = np.float32(total + value)
-    values *= 1.0 / float(total)
+        total += value
+    values *= 1.0 / total
     return values
 
 
@@ -448,7 +395,7 @@ def _convolve_axis_fsl_serial(
         x = voxel % nx
         y = (voxel // nx) % ny
         z = voxel // (nx * ny)
-        value = np.float32(0.0)
+        value = 0.0
         for index in range(kernel.size):
             offset = index - radius
             sx, sy, sz = x, y, z
@@ -459,35 +406,51 @@ def _convolve_axis_fsl_serial(
             else:
                 sz += offset
             if 0 <= sx < nx and 0 <= sy < ny and 0 <= sz < nz:
-                value = np.float32(value + source[sx, sy, sz] * kernel[index])
-        output[x, y, z] = value
+                value += float(source[sx, sy, sz]) * float(kernel[index])
+        output[x, y, z] = np.float32(value)
     return output
 
 
-@njit(cache=True, parallel=True)
+@njit(cache=True, parallel=True, fastmath=False)
 def _convolve_axis_fsl_parallel(
     source: np.ndarray, kernel: np.ndarray, axis: int
 ) -> np.ndarray:
+    """Zero-padded 1D separable convolution with branch-free axis specialization."""
+
     nx, ny, nz = source.shape
     radius = kernel.size // 2
+    ksize = kernel.size
     output = np.empty_like(source)
-    for voxel in prange(nx * ny * nz):
-        x = voxel % nx
-        y = (voxel // nx) % ny
-        z = voxel // (nx * ny)
-        value = np.float32(0.0)
-        for index in range(kernel.size):
-            offset = index - radius
-            sx, sy, sz = x, y, z
-            if axis == 0:
-                sx += offset
-            elif axis == 1:
-                sy += offset
-            else:
-                sz += offset
-            if 0 <= sx < nx and 0 <= sy < ny and 0 <= sz < nz:
-                value = np.float32(value + source[sx, sy, sz] * kernel[index])
-        output[x, y, z] = value
+    if axis == 0:
+        for z in prange(nz):
+            for y in range(ny):
+                for x in range(nx):
+                    value = 0.0
+                    s0 = max(0, radius - x)
+                    s1 = min(ksize, nx + radius - x)
+                    for index in range(s0, s1):
+                        value += float(source[x + index - radius, y, z]) * kernel[index]
+                    output[x, y, z] = np.float32(value)
+    elif axis == 1:
+        for z in prange(nz):
+            for y in range(ny):
+                s0 = max(0, radius - y)
+                s1 = min(ksize, ny + radius - y)
+                for x in range(nx):
+                    value = 0.0
+                    for index in range(s0, s1):
+                        value += float(source[x, y + index - radius, z]) * kernel[index]
+                    output[x, y, z] = np.float32(value)
+    else:
+        for z in prange(nz):
+            s0 = max(0, radius - z)
+            s1 = min(ksize, nz + radius - z)
+            for y in range(ny):
+                for x in range(nx):
+                    value = 0.0
+                    for index in range(s0, s1):
+                        value += float(source[x, y, z + index - radius]) * kernel[index]
+                    output[x, y, z] = np.float32(value)
     return output
 
 
@@ -672,6 +635,8 @@ def zoom_fnirt_spline_coefficients(
     )
     intermediate = _apply_spline_coefficient_maps(values, *first_maps)
     target_shape = fsl_coefficient_shape(new_shape, new_knot_spacing)
+    if tuple(int(v) for v in new_knot_spacing) == intermediate_spacing:
+        return intermediate
     second_maps = tuple(
         _spline_mapping_matrix(
             new_shape[axis],
@@ -683,6 +648,30 @@ def zoom_fnirt_spline_coefficients(
         for axis in range(3)
     )
     return _apply_spline_coefficient_maps(intermediate, *second_maps)
+
+
+def _fit_ones_spline_coefficients(
+    shape: tuple[int, int, int], knot_spacing: tuple[int, int, int]
+) -> np.ndarray:
+    """Rank-1 exact spline fit of a constant-1 field without allocating a 3D volume."""
+
+    factors = []
+    for axis in range(3):
+        n_vox = int(shape[axis])
+        ksp = int(knot_spacing[axis])
+        design = spline_design_matrix(n_vox, ksp)
+        n_coeff = design.shape[1]
+        stabilizer = np.zeros((n_vox, n_coeff), dtype=np.float64)
+        stabilizer[0, 0] = 2.0
+        stabilizer[0, 1] = -1.0
+        stabilizer[0, -1] = -1.0
+        stabilizer[-1, 0] = -1.0
+        stabilizer[-1, -2] = -1.0
+        stabilizer[-1, -1] = 2.0
+        augmented = np.vstack((design, 0.005 * stabilizer))
+        rhs = design.T @ np.ones(n_vox, dtype=np.float64)
+        factors.append(np.linalg.solve(augmented.T @ augmented, rhs))
+    return factors[0][:, None, None] * factors[1][None, :, None] * factors[2][None, None, :]
 
 
 def initialize_fnirt_intensity_mapping(
@@ -698,9 +687,7 @@ def initialize_fnirt_intensity_mapping(
             voxel_sizes_mm, SIMNIBS46_FNIRT_LEVELS[-1].subsampling
         )
     )
-    full_coefficients = fit_spline_coefficients(
-        np.ones(reference_shape, dtype=np.float32), full_bias_spacing
-    )
+    full_coefficients = _fit_ones_spline_coefficients(reference_shape, full_bias_spacing)
     level_shape = fsl_fnirt_subsampled_shape(reference_shape, level.subsampling)
     level_voxel_sizes = tuple(
         float(value) * level.subsampling for value in voxel_sizes_mm
@@ -715,9 +702,7 @@ def initialize_fnirt_intensity_mapping(
         level_voxel_sizes,
         level_spacing,
     )
-    bias = expand_spline_coefficients(
-        level_coefficients, level_shape, level_spacing
-    ).astype(np.float32)
+    bias = expand_spline_coefficients(level_coefficients, level_shape, level_spacing)
     global_coefficients = np.zeros(5, dtype=np.float64)
     global_coefficients[1] = 1.0
     return FnirtIntensityMapping(
@@ -728,30 +713,32 @@ def initialize_fnirt_intensity_mapping(
     )
 
 
-@njit(cache=True)
+@njit(cache=True, parallel=True, fastmath=False)
 def _apply_fnirt_intensity_mapping_fsl_order(
     reference: np.ndarray,
     global_coefficients: np.ndarray,
     bias_field: np.ndarray,
 ) -> np.ndarray:
     nx, ny, nz = reference.shape
-    output = np.empty_like(reference)
-    for z in range(nz):
+    output = np.empty(reference.shape, dtype=np.float32)
+    n_order = global_coefficients.size
+    for z in prange(nz):
         for y in range(ny):
             for x in range(nx):
-                mapped = np.float32(global_coefficients[0])
+                r = float(reference[x, y, z])
+                mapped = float(global_coefficients[0])
                 product = 1.0
-                for order in range(1, global_coefficients.size):
-                    product *= reference[x, y, z]
-                    mapped = np.float32(mapped + global_coefficients[order] * product)
-                output[x, y, z] = np.float32(mapped * bias_field[x, y, z])
+                for order in range(1, n_order):
+                    product *= r
+                    mapped += float(global_coefficients[order]) * product
+                output[x, y, z] = np.float32(mapped * float(bias_field[x, y, z]))
     return output
 
 
 def apply_fnirt_intensity_mapping(
     reference: np.ndarray, mapping: FnirtIntensityMapping
 ) -> np.ndarray:
-    """Scale a level reference using FSL's polynomial and local bias order."""
+    """Scale a level reference using float64 polynomial and bias evaluation."""
 
     values = np.asarray(reference, dtype=np.float32)
     if values.shape != mapping.bias_field.shape or not np.all(np.isfinite(values)):
@@ -759,25 +746,33 @@ def apply_fnirt_intensity_mapping(
     return _apply_fnirt_intensity_mapping_fsl_order(
         values,
         np.asarray(mapping.global_coefficients, dtype=np.float64),
-        np.asarray(mapping.bias_field, dtype=np.float32),
+        np.asarray(mapping.bias_field, dtype=np.float64),
     )
 
 
-@njit(cache=True)
+@njit(cache=True, parallel=True, fastmath=False)
 def _masked_ssd_fsl_order(
     moving: np.ndarray, reference: np.ndarray, mask: np.ndarray
 ) -> tuple[float, int]:
     nx, ny, nz = moving.shape
-    total = 0.0
-    count = 0
-    for z in range(nz):
+    slice_totals = np.zeros(nz, dtype=np.float64)
+    slice_counts = np.zeros(nz, dtype=np.int64)
+    for z in prange(nz):
+        total = 0.0
+        count = 0
         for y in range(ny):
             for x in range(nx):
                 if mask[x, y, z]:
-                    difference = np.float32(moving[x, y, z] - reference[x, y, z])
-                    squared = np.float32(difference * difference)
-                    total += squared
+                    diff = float(moving[x, y, z]) - float(reference[x, y, z])
+                    total += diff * diff
                     count += 1
+        slice_totals[z] = total
+        slice_counts[z] = count
+    total = 0.0
+    count = 0
+    for z in range(nz):
+        total += slice_totals[z]
+        count += slice_counts[z]
     return total, count
 
 
@@ -878,16 +873,14 @@ def _fnirt_intensity_gradient_images_fsl_order(
     for z in range(nz):
         for y in range(ny):
             for x in range(nx):
-                ref = reference[x, y, z]
-                ref_power = np.float32(ref)
-                weighted = np.float32(global_coefficients[0])
+                ref = float(reference[x, y, z])
+                ref_power = ref
+                weighted = float(global_coefficients[0])
                 for order in range(1, global_coefficients.size):
-                    weighted = np.float32(
-                        weighted + np.float32(ref_power * global_coefficients[order])
-                    )
+                    weighted += ref_power * float(global_coefficients[order])
                     if order < global_coefficients.size - 1:
-                        ref_power = np.float32(ref_power * ref)
-                weighted_reference[x, y, z] = weighted
+                        ref_power *= ref
+                weighted_reference[x, y, z] = np.float32(weighted)
                 if mask[x, y, z]:
                     product = 1.0
                     for order in range(global_coefficients.size):
@@ -902,7 +895,7 @@ def _fnirt_intensity_gradient_images_fsl_order(
 
 @njit(cache=True, parallel=True, fastmath=False)
 def _fnirt_displacement_jte_values(images, mask, basis_x, basis_y, basis_z):
-    """三个独立累加器共享支持与权重，保留各分量的 z/y/x 规约。"""
+    """Accumulate all three displacement Jte components sharing support and weights."""
 
     first_x, last_x = _spline_row_support(basis_x.T)
     first_y, last_y = _spline_row_support(basis_y.T)
@@ -937,7 +930,7 @@ def _fnirt_displacement_jte_values(images, mask, basis_x, basis_y, basis_z):
 
 
 def _fnirt_displacement_jte(difference, derivatives, mask, basis_x, basis_y, basis_z):
-    """先按原 float32 乘法生成数据；非有限乘积沿用原投影传播规则。"""
+    """Multiply residuals and derivatives as float32; fall back for non-finite values."""
 
     images = np.multiply(difference[..., None], derivatives, dtype=np.float32)
     if not np.all(np.isfinite(images)):
@@ -1098,6 +1091,7 @@ def evaluate_fnirt_gradient(
         bias_gradient=bias_gradient,
         global_gradient=global_gradient,
         cost=cost,
+        weighted_reference=weighted_reference,
     )
 
 
@@ -1240,10 +1234,7 @@ def _spline_basis_sparse(
     np.cumsum(counts, out=output_indptr[1:])
     output_data = np.empty(int(output_indptr[-1]), dtype=np.float64)
     output_indices = np.empty(int(output_indptr[-1]), dtype=np.int32)
-    previous_workers = get_num_threads()
-    try:
-        active_workers = min(workers, previous_workers)
-        set_available_numba_threads(active_workers)
+    with numba_threads(workers) as active_workers:
         _fill_spline_basis_sparse_fsl_order(
             field_shape,
             axes[0].data,
@@ -1261,8 +1252,6 @@ def _spline_basis_sparse(
             tuple(axis.shape[1] for axis in axes),
             active_workers,
         )
-    finally:
-        set_num_threads(previous_workers)
     return csr_matrix(
         (output_data, output_indices, output_indptr),
         shape=(
@@ -1301,10 +1290,7 @@ def _selected_spline_basis_sparse(
     np.cumsum(counts, out=output_indptr[1:])
     output_data = np.empty(int(output_indptr[-1]), dtype=np.float64)
     output_indices = np.empty(int(output_indptr[-1]), dtype=np.int32)
-    previous_workers = get_num_threads()
-    try:
-        active_workers = min(workers, previous_workers)
-        set_available_numba_threads(active_workers)
+    with numba_threads(workers) as active_workers:
         _fill_selected_spline_basis_sparse_fsl_order(
             voxel_indices,
             field_shape,
@@ -1323,8 +1309,6 @@ def _selected_spline_basis_sparse(
             tuple(axis.shape[1] for axis in axes),
             active_workers,
         )
-    finally:
-        set_num_threads(previous_workers)
     return csr_matrix(
         (output_data, output_indices, output_indptr),
         shape=(
@@ -1511,7 +1495,7 @@ def _symmetric_spline_lower_pattern(
 def _spline_support_lower_bound(
     indices: np.ndarray, start: int, stop: int, voxel: int
 ) -> int:
-    """跳过有序支持域中小于另一支持域首体素的索引。"""
+    """Skip sorted support indices smaller than the other support's first voxel."""
 
     while start < stop:
         middle = start + (stop - start) // 2
@@ -1675,10 +1659,7 @@ def _symmetric_spline_jtj_blocks(
     weight_matrix = np.vstack(
         tuple(np.asarray(values, dtype=np.float32) for values in voxel_weights)
     )
-    previous_workers = get_num_threads()
-    try:
-        active_workers = min(workers, previous_workers)
-        set_available_numba_threads(active_workers)
+    with numba_threads(workers) as active_workers:
         block_values = _symmetric_spline_jtj_values_fsl_order(
             np.asarray(matrix.data, dtype=np.float64),
             np.asarray(matrix.indices),
@@ -1688,8 +1669,6 @@ def _symmetric_spline_jtj_blocks(
             pattern_indptr,
             active_workers,
         )
-    finally:
-        set_num_threads(previous_workers)
     coefficient_count = matrix.shape[1]
     blocks = []
     for values in block_values:
@@ -1706,7 +1685,7 @@ def _symmetric_spline_jtj_blocks(
 def _spline_axis_support(
     field_size: int, knot_spacing: int
 ) -> tuple[np.ndarray, np.ndarray]:
-    """缓存固定一维基底及其连续非零支持域，不包含动态掩膜。"""
+    """Cache fixed 1D spline bases and their contiguous nonzero support bounds."""
 
     basis = np.ascontiguousarray(spline_design_matrix(field_size, knot_spacing).T)
     bounds = np.zeros((basis.shape[0], 2), dtype=np.int64)
@@ -1718,110 +1697,23 @@ def _spline_axis_support(
 
 
 @lru_cache(maxsize=24)
-def _spline_support_output_pattern(
+def _cached_separable_pattern(
     field_shape: tuple[int, int, int],
     left_spacing: tuple[int, int, int],
     right_spacing: tuple[int, int, int],
     symmetric: bool,
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, tuple[int, int]]:
-    """缓存 x 最快的系数对结构；交叉块仅保留几何上相交的支持域。"""
+) -> SeparableJtjPattern:
+    """Cache 1D overlap pairs and sorted CSR scatter tables per level geometry."""
 
-    if symmetric:
-        coefficient_shape = fsl_coefficient_shape(field_shape, left_spacing)
-        indptr, indices = _symmetric_spline_lower_pattern(coefficient_shape)
-        matrix_shape = (int(np.prod(coefficient_shape)),) * 2
-    else:
-        axes = []
-        for size, left, right in zip(field_shape, left_spacing, right_spacing, strict=True):
-            left_bounds = _spline_axis_support(size, left)[1]
-            right_bounds = _spline_axis_support(size, right)[1]
-            overlap = np.maximum(left_bounds[:, 0, None], right_bounds[None, :, 0]) < (
-                np.minimum(left_bounds[:, 1, None], right_bounds[None, :, 1])
-            )
-            axes.append(csc_matrix(overlap))
-        pattern = kron(axes[2], kron(axes[1], axes[0], format="csc"), format="csc")
-        indptr, indices, matrix_shape = pattern.indptr, pattern.indices, pattern.shape
-    columns = np.repeat(np.arange(indptr.size - 1, dtype=np.int32), np.diff(indptr))
-    return indptr, indices, columns, matrix_shape
-
-
-@njit(cache=True, parallel=True)
-def _direct_spline_jtj_values(
-    left_x: np.ndarray, left_y: np.ndarray, left_z: np.ndarray,
-    right_x: np.ndarray, right_y: np.ndarray, right_z: np.ndarray,
-    left_bounds_x: np.ndarray, left_bounds_y: np.ndarray, left_bounds_z: np.ndarray,
-    right_bounds_x: np.ndarray, right_bounds_y: np.ndarray, right_bounds_z: np.ndarray,
-    selected: np.ndarray, integral: np.ndarray, weights: np.ndarray,
-    rows: np.ndarray, columns: np.ndarray,
-    left_shape: tuple[int, int, int], right_shape: tuple[int, int, int],
-    field_shape: tuple[int, int, int],
-) -> np.ndarray:
-    """直接访问支持交集，保留原 z/y/x 顺序和每项乘加括号。"""
-
-    count = weights.shape[0]
-    values = np.empty((rows.size, count), dtype=np.float64)
-    nx, ny, _ = field_shape
-    lx, ly, _ = left_shape
-    rx, ry, _ = right_shape
-    for entry in prange(rows.size):
-        row, column = rows[entry], columns[entry]
-        ax, ay, az = row % lx, (row // lx) % ly, row // (lx * ly)
-        bx, by, bz = column % rx, (column // rx) % ry, column // (rx * ry)
-        x0 = max(left_bounds_x[ax, 0], right_bounds_x[bx, 0])
-        x1 = min(left_bounds_x[ax, 1], right_bounds_x[bx, 1])
-        y0 = max(left_bounds_y[ay, 0], right_bounds_y[by, 0])
-        y1 = min(left_bounds_y[ay, 1], right_bounds_y[by, 1])
-        z0 = max(left_bounds_z[az, 0], right_bounds_z[bz, 0])
-        z1 = min(left_bounds_z[az, 1], right_bounds_z[bz, 1])
-        v0, v1, v2, v3, v4, v5 = 0.0, 0.0, 0.0, 0.0, 0.0, 0.0
-        for block in range(count):
-            values[entry, block] = 0.0
-        if x0 >= x1 or y0 >= y1 or z0 >= z1:
-            continue
-        occupied = (
-            integral[x1, y1, z1] - integral[x0, y1, z1]
-            - integral[x1, y0, z1] - integral[x1, y1, z0]
-            + integral[x0, y0, z1] + integral[x0, y1, z0]
-            + integral[x1, y0, z0] - integral[x0, y0, z0]
-        )
-        if occupied == 0:
-            continue
-        for z in range(z0, z1):
-            lz, rz = left_z[az, z], right_z[bz, z]
-            for y in range(y0, y1):
-                lyv, ryv = left_y[ay, y], right_y[by, y]
-                offset = (z * ny + y) * nx
-                for x in range(x0, x1):
-                    voxel = offset + x
-                    if not selected[voxel]:
-                        continue
-                    # 原 CSR 基底为 bz*(by*bx)，不得重排括号或体素规约顺序。
-                    row_basis = lz * (lyv * left_x[ax, x])
-                    column_basis = rz * (ryv * right_x[bx, x])
-                    if count == 6:
-                        v0 += (column_basis * weights[0, voxel]) * row_basis
-                        v1 += (column_basis * weights[1, voxel]) * row_basis
-                        v2 += (column_basis * weights[2, voxel]) * row_basis
-                        v3 += (column_basis * weights[3, voxel]) * row_basis
-                        v4 += (column_basis * weights[4, voxel]) * row_basis
-                        v5 += (column_basis * weights[5, voxel]) * row_basis
-                    elif count == 3:
-                        v0 += (column_basis * weights[0, voxel]) * row_basis
-                        v1 += (column_basis * weights[1, voxel]) * row_basis
-                        v2 += (column_basis * weights[2, voxel]) * row_basis
-                    elif count == 1:
-                        v0 += (column_basis * weights[0, voxel]) * row_basis
-                    else:
-                        for block in range(count):
-                            values[entry, block] += (column_basis * weights[block, voxel]) * row_basis
-        if count == 6:
-            values[entry, 0], values[entry, 1], values[entry, 2] = v0, v1, v2
-            values[entry, 3], values[entry, 4], values[entry, 5] = v3, v4, v5
-        elif count == 3:
-            values[entry, 0], values[entry, 1], values[entry, 2] = v0, v1, v2
-        elif count == 1:
-            values[entry, 0] = v0
-    return values.T
+    left_axes = tuple(
+        _spline_axis_support(size, spacing)[0]
+        for size, spacing in zip(field_shape, left_spacing, strict=True)
+    )
+    right_axes = tuple(
+        _spline_axis_support(size, spacing)[0]
+        for size, spacing in zip(field_shape, right_spacing, strict=True)
+    )
+    return build_separable_jtj_pattern(left_axes, right_axes, symmetric=symmetric)
 
 
 def _direct_spline_jtj_blocks(
@@ -1834,7 +1726,7 @@ def _direct_spline_jtj_blocks(
     *,
     symmetric: bool = False,
 ) -> tuple[csc_matrix, ...]:
-    """由固定支持域直接组装同一 JᵀWJ，保持原浮点规约与线程预算。"""
+    """Assemble ``J^T W_k J`` blocks via separable X -> Y -> Z FP64 contraction."""
 
     if not voxel_weights:
         return ()
@@ -1846,96 +1738,38 @@ def _direct_spline_jtj_blocks(
     voxel_count = int(np.prod(field_shape))
     if selection.shape != (voxel_count,):
         raise ValueError("selected mask must match the flattened field")
-    selected_count = int(np.count_nonzero(selection))
-    dtype = np.float32 if symmetric else np.float64
-    weights = np.zeros((len(voxel_weights), voxel_count), dtype=dtype)
-    for block, weight in enumerate(voxel_weights):
-        values = np.asarray(weight, dtype=dtype)
-        if values.shape != (selected_count,):
-            raise ValueError("selected voxel weights must match the basis rows")
-        weights[block, selection] = values
-    integral = np.zeros(tuple(size + 1 for size in field_shape), dtype=np.int64)
-    integral[1:, 1:, 1:] = selection.reshape(field_shape, order="F")
-    for axis in range(3):
-        np.cumsum(integral, axis=axis, out=integral)
-    left = tuple(_spline_axis_support(size, spacing) for size, spacing in zip(field_shape, left_spacing, strict=True))
-    right = tuple(_spline_axis_support(size, spacing) for size, spacing in zip(field_shape, right_spacing, strict=True))
-    indptr, indices, columns, matrix_shape = _spline_support_output_pattern(
-        field_shape, left_spacing, right_spacing, symmetric
+    nx, ny, nz = (int(v) for v in field_shape)
+    pattern = _cached_separable_pattern(
+        (nx, ny, nz),
+        tuple(int(v) for v in left_spacing),
+        tuple(int(v) for v in right_spacing),
+        symmetric,
     )
-    previous_workers = get_num_threads()
-    try:
-        set_available_numba_threads(min(workers, previous_workers))
-        block_values = _direct_spline_jtj_values(
-            *(axis[0] for axis in left), *(axis[0] for axis in right),
-            *(axis[1] for axis in left), *(axis[1] for axis in right),
-            selection, integral, weights, indices, columns,
-            fsl_coefficient_shape(field_shape, left_spacing),
-            fsl_coefficient_shape(field_shape, right_spacing), field_shape,
+    with numba_threads(workers):
+        weights_xyzk = pack_selected_weights_xyzk(
+            (nx, ny, nz), selection, voxel_weights
         )
-    finally:
-        set_num_threads(previous_workers)
-    blocks = []
-    for value in block_values:
-        matrix = csc_matrix((value.copy(), indices.copy(), indptr.copy()), shape=matrix_shape)
-        matrix.eliminate_zeros()
-        if symmetric:
-            matrix = (matrix + tril(matrix, k=-1).T).tocsc()
-        blocks.append(matrix)
-    return tuple(blocks)
-
-
-@lru_cache(maxsize=16)
-def _spline_projection_geometry(shape, spacing):
-    """只缓存一维非零支持域，不缓存随形变变化的掩膜和权重。"""
-    axes = tuple(axis.tocsc() for axis in _spline_basis_axes(shape, spacing))
-    return tuple(
-        array for axis in axes for array in (axis.data, axis.indices, axis.indptr)
-    )
-
-
-@njit(cache=True, nogil=True, parallel=True, fastmath=False)
-def _spline_projection_kernel(values, selected, nx, ny, xd, xi, xp, yd, yi, yp, zd, zi, zp):
-    """每个系数一次遍历体素，同时更新独立列，保持原累加次序。"""
-    cx = xp.size - 1
-    cy = yp.size - 1
-    cz = zp.size - 1
-    result = np.zeros((cx * cy * cz, values.shape[1]), dtype=np.float64)
-    for coefficient in prange(result.shape[0]):
-        x = coefficient % cx
-        y = (coefficient // cx) % cy
-        z = coefficient // (cx * cy)
-        for pz in range(zp[z], zp[z + 1]):
-            for py in range(yp[y], yp[y + 1]):
-                offset = (zi[pz] * ny + yi[py]) * nx
-                for px in range(xp[x], xp[x + 1]):
-                    voxel = offset + xi[px]
-                    if selected[voxel]:
-                        # 与原稀疏基底生成的 z*(y*x) 括号及 CSC 累加次序一致。
-                        basis = zd[pz] * (yd[py] * xd[px])
-                        for column in range(values.shape[1]):
-                            result[coefficient, column] += basis * float(values[voxel, column])
-    return result
+        return separable_jtj_csr_blocks(weights_xyzk, pattern, as_csc=True)
 
 
 def _spline_projection_many(values, selected, shape, spacing, workers=8):
-    """合并多列投影，避免完整三维稀疏基底及重复基底扫描。"""
+    """Project multiple masked 3D fields to spline coefficients via separable passes."""
+
     if selected.shape != (int(np.prod(shape)),):
         raise ValueError("selected mask must match the flattened field")
     if not values or any(np.shape(value) != shape for value in values):
         raise ValueError("projection weights must match the field shape")
-    packed = np.column_stack([
-        np.asarray(value).reshape(-1, order="F") for value in values
-    ])
-    previous = get_num_threads()
-    set_available_numba_threads(min(workers, previous))
-    try:
-        return _spline_projection_kernel(
-            packed, selected, shape[0], shape[1],
-            *_spline_projection_geometry(tuple(shape), tuple(spacing)),
-        )
-    finally:
-        set_num_threads(previous)
+    mask_3d = np.asarray(selected, dtype=bool).reshape(shape, order="F")
+    images_xyzk = np.empty((*shape, len(values)), dtype=np.float64)
+    for col, value in enumerate(values):
+        field = np.asarray(value, dtype=np.float64)
+        images_xyzk[..., col] = np.where(mask_3d, field, 0.0)
+    basis_axes = tuple(
+        spline_design_matrix(size, ksp) for size, ksp in zip(shape, spacing, strict=True)
+    )
+    with numba_threads(workers):
+        projected = separable_jte_many(images_xyzk, *basis_axes)
+    return projected.reshape(-1, len(values), order="F")
 
 
 def evaluate_fnirt_hessian(
@@ -1986,11 +1820,8 @@ def evaluate_fnirt_hessian(
     if not isinstance(workers, (int, np.integer)) or workers < 1:
         raise ValueError("workers must be a positive integer")
     selected = np.asarray(mask, dtype=bool).reshape(-1, order="F")
-    # 直接后端只需一维支持域；显式基底及单线程参考保留原路径。
-    direct_projection = (
-        (_hessian_builder is not None or workers > 1)
-        and _displacement_basis is None and _bias_basis is None
-    )
+    # Use the separable direct backend for all worker counts unless caller supplied bases.
+    direct_projection = _displacement_basis is None and _bias_basis is None
     selected_displacement_basis = None
     if not direct_projection:
         selected_displacement_basis = (
@@ -2006,7 +1837,7 @@ def evaluate_fnirt_hessian(
     partials = tuple(
         np.asarray(
             cost.warped_moving.derivatives_per_mm[..., component],
-            dtype=np.float32,
+            dtype=np.float64,
         )
         for component in range(3)
     )
@@ -2030,7 +1861,7 @@ def evaluate_fnirt_hessian(
     block_indices = tuple((row, column) for row in range(3) for column in range(row, 3))
 
     displacement_weights = tuple(
-        np.multiply(partials[row], partials[column], dtype=np.float32).reshape(
+        np.multiply(partials[row], partials[column], dtype=np.float64).reshape(
             -1, order="F"
         )[selected]
         for row, column in block_indices
@@ -2042,7 +1873,7 @@ def evaluate_fnirt_hessian(
         spacing: tuple[int, int, int],
         supplied_basis: bool,
     ) -> tuple[csc_matrix, ...]:
-        """按显式后端组装，默认 CPU 保留单线程及传入基底的原路径。"""
+        """Dispatch symmetric J^T W J assembly to CUDA, separable direct, or explicit basis."""
 
         if _hessian_builder is not None:
             return _hessian_builder(
@@ -2054,8 +1885,6 @@ def evaluate_fnirt_hessian(
                 workers,
                 symmetric=True,
             )
-        if workers == 1:
-            return _selected_sparse_jtj_blocks(basis, basis, weights, 1)
         if supplied_basis:
             return _symmetric_spline_jtj_blocks(
                 basis,
@@ -2105,13 +1934,16 @@ def evaluate_fnirt_hessian(
         )
 
     reference = np.asarray(level_images.reference, dtype=np.float32)
-    weighted_reference, _ = _fnirt_intensity_gradient_images_fsl_order(
-        reference,
-        np.zeros_like(reference),
-        mask,
-        np.asarray(intensity_mapping.bias_field, dtype=np.float32),
-        np.asarray(intensity_mapping.global_coefficients, dtype=np.float64),
-    )
+    weighted_reference = gradient.weighted_reference
+    if weighted_reference is None:
+        weighted_reference, _ = _fnirt_intensity_gradient_images_fsl_order(
+            reference,
+            np.zeros_like(reference),
+            mask,
+            np.asarray(intensity_mapping.bias_field, dtype=np.float32),
+            np.asarray(intensity_mapping.global_coefficients, dtype=np.float64),
+        )
+    weighted_reference_f64 = np.asarray(weighted_reference, dtype=np.float64)
     selected_bias_basis = None
     if not direct_projection:
         selected_bias_basis = (
@@ -2134,51 +1966,52 @@ def evaluate_fnirt_hessian(
         else _bias_regularization
     )
     local_weights = np.multiply(
-        weighted_reference, weighted_reference, dtype=np.float32
+        weighted_reference_f64, weighted_reference_f64, dtype=np.float64
     ).reshape(-1, order="F")[selected]
     bias = np.asarray(intensity_mapping.bias_field, dtype=np.float64)
-    global_derivatives = np.empty(
-        (reference.size, intensity_mapping.global_coefficients.size),
-        dtype=np.float64,
-    )
-    reference_flat = reference.reshape(-1, order="F").astype(np.float64)
-    bias_flat = bias.reshape(-1, order="F")
-    power = np.ones(reference.size, dtype=np.float64)
-    for order in range(global_derivatives.shape[1]):
-        global_derivatives[:, order] = bias_flat * power
-        power *= reference_flat
-    global_valid = global_derivatives[selected]
+    n_orders = intensity_mapping.global_coefficients.size
+    reference_flat_sel = reference.reshape(-1, order="F")[selected].astype(np.float64)
+    bias_flat_sel = bias.reshape(-1, order="F")[selected]
+    global_valid = np.empty((reference_flat_sel.size, n_orders), dtype=np.float64)
+    power = np.ones(reference_flat_sel.size, dtype=np.float64)
+    for order in range(n_orders):
+        global_valid[:, order] = bias_flat_sel * power
+        if order < n_orders - 1:
+            power *= reference_flat_sel
     global_hessian = csc_matrix(global_valid.T @ global_valid)
-    weighted_bias = np.multiply(
-        weighted_reference,
-        np.asarray(intensity_mapping.bias_field, dtype=np.float32),
-        dtype=np.float32,
-    )
+    ref_f64 = reference.astype(np.float64)
+    # Precompute reference powers once and share across local-global and cross terms.
+    bias_powers = []
+    ref_power = None
+    for order in range(n_orders):
+        if order == 0:
+            bias_powers.append(bias)
+        else:
+            ref_power = ref_f64 if order == 1 else ref_power * ref_f64
+            bias_powers.append(bias * ref_power)
     local_global_columns = []
     local_global_weights = []
-    reference_power = np.ones_like(reference)
-    for order in range(global_derivatives.shape[1]):
-        weight = (
-            weighted_bias
-            if order == 0
-            else np.multiply(weighted_bias, reference_power, dtype=np.float32)
-        )
+    for order in range(n_orders):
+        weight = weighted_reference_f64 * bias_powers[order]
         if direct_projection:
             local_global_weights.append(weight)
         else:
             local_global_columns.append(
-                selected_bias_basis.T
-                @ weight.reshape(-1, order="F")[selected].astype(np.float64)
+                selected_bias_basis.T @ weight.reshape(-1, order="F")[selected]
             )
-        if order < global_derivatives.shape[1] - 1:
-            reference_power = np.multiply(reference_power, reference, dtype=np.float32)
     local_global = csc_matrix(
-        _spline_projection_many(local_global_weights, selected, reference.shape,
-                                intensity_mapping.bias_knot_spacing, workers)
-        if direct_projection else np.column_stack(local_global_columns)
+        _spline_projection_many(
+            local_global_weights,
+            selected,
+            reference.shape,
+            intensity_mapping.bias_knot_spacing,
+            workers,
+        )
+        if direct_projection
+        else np.column_stack(local_global_columns)
     )
     cross_weights = tuple(
-        np.multiply(partial, weighted_reference, dtype=np.float32).reshape(
+        np.multiply(partial, weighted_reference_f64, dtype=np.float64).reshape(
             -1, order="F"
         )[selected]
         for partial in partials
@@ -2211,7 +2044,7 @@ def evaluate_fnirt_hessian(
             cross_weights,
             workers,
         )
-        if workers == 1 or _displacement_basis is not None or _bias_basis is not None
+        if not direct_projection
         else _direct_spline_jtj_blocks(
             level_images.reference.shape,
             displacement_knot_spacing,
@@ -2237,35 +2070,32 @@ def evaluate_fnirt_hessian(
     for partial, local_cross_block in zip(partials, local_cross_blocks, strict=True):
         local_cross = -local_cross_block
         global_cross_columns = []
-        reference_power = np.ones_like(reference)
-        bias_float = np.asarray(intensity_mapping.bias_field, dtype=np.float32)
-        for order in range(global_derivatives.shape[1]):
-            bias_power = (
-                bias_float
-                if order == 0
-                else np.multiply(bias_float, reference_power, dtype=np.float32)
-            )
-            weight = -np.multiply(partial, bias_power, dtype=np.float32)
+        for order in range(n_orders):
+            weight = -(partial * bias_powers[order])
             if direct_projection:
                 global_cross_weights.append(weight)
             else:
                 global_cross_columns.append(
                     selected_displacement_basis.T
-                    @ weight.reshape(-1, order="F")[selected].astype(np.float64)
+                    @ weight.reshape(-1, order="F")[selected]
                 )
-            if order < global_derivatives.shape[1] - 1:
-                reference_power = np.multiply(
-                    reference_power, reference, dtype=np.float32
-                )
-        global_cross = None if direct_projection else csc_matrix(np.column_stack(global_cross_columns))
+        global_cross = (
+            None if direct_projection else csc_matrix(np.column_stack(global_cross_columns))
+        )
         cross_rows.append([local_cross, global_cross])
     if direct_projection:
         projected = _spline_projection_many(
-            global_cross_weights, selected, reference.shape, displacement_knot_spacing, workers,
+            global_cross_weights,
+            selected,
+            reference.shape,
+            displacement_knot_spacing,
+            workers,
         )
-        columns = global_derivatives.shape[1]
         for component in range(3):
-            cross_rows[component][1] = csc_matrix(projected[:, component * columns:(component + 1) * columns])
+            cross_rows[component][1] = csc_matrix(
+                projected[:, component * n_orders : (component + 1) * n_orders]
+            )
+    del bias_powers, ref_power
     cross_hessian = scale * bmat(cross_rows, format="csc")
     hessian = bmat(
         [
@@ -2280,6 +2110,285 @@ def evaluate_fnirt_hessian(
         intensity_hessian=intensity_hessian,
         cross_hessian=cross_hessian,
         gradient=gradient,
+    )
+
+
+def _ensure_csr_int32(matrix: csc_matrix | csr_matrix) -> csr_matrix | None:
+    """Convert a sparse regularization matrix to canonical int32 CSR when it fits."""
+
+    if matrix.nnz > 2_147_483_647:
+        return None
+    csr = matrix.tocsr(copy=True)
+    csr.sort_indices()
+    csr.indptr = csr.indptr.astype(np.int32, copy=False)
+    csr.indices = csr.indices.astype(np.int32, copy=False)
+    csr.data = np.asarray(csr.data, dtype=np.float64)
+    return csr
+
+
+def build_fnirt_hessian_operator(
+    level_images: FnirtLevelImages,
+    reference_affine: np.ndarray,
+    moving_affine: np.ndarray,
+    affine_matrix: np.ndarray,
+    intensity_mapping: FnirtIntensityMapping,
+    level: FnirtLevel,
+    *,
+    nonlinear_displacement: np.ndarray | None = None,
+    displacement_coefficients: np.ndarray | None = None,
+    displacement_knot_spacing: tuple[int, int, int] = (2, 2, 2),
+    bias_regularization_weight: float = 10_000.0,
+    workers: int = 1,
+    _gradient_evaluation: FnirtGradientEvaluation | None = None,
+    _displacement_regularization_csr: csr_matrix | None = None,
+    _bias_regularization_csr: csr_matrix | None = None,
+    _cuda_block_builder: Callable[..., object] | None = None,
+):
+    """Build a shared-index block FNIRT Hessian operator without bmat or CSC copies."""
+
+    gradient = _gradient_evaluation
+    if gradient is None:
+        gradient = evaluate_fnirt_gradient(
+            level_images,
+            reference_affine,
+            moving_affine,
+            affine_matrix,
+            intensity_mapping,
+            level,
+            nonlinear_displacement=nonlinear_displacement,
+            displacement_coefficients=displacement_coefficients,
+            displacement_knot_spacing=displacement_knot_spacing,
+            bias_regularization_weight=bias_regularization_weight,
+        )
+    cost = gradient.cost
+    mask = cost.warped_moving.mask
+    scale = 2.0 / cost.voxel_count
+    if not isinstance(workers, (int, np.integer)) or workers < 1:
+        raise ValueError("workers must be a positive integer")
+    field_shape = tuple(int(v) for v in level_images.reference.shape)
+    disp_spacing = tuple(int(v) for v in displacement_knot_spacing)
+    selected = np.asarray(mask, dtype=bool).reshape(-1, order="F")
+    partials = tuple(
+        np.asarray(
+            cost.warped_moving.derivatives_per_mm[..., component],
+            dtype=np.float64,
+        )
+        for component in range(3)
+    )
+    reg_d = _displacement_regularization_csr
+    if reg_d is None:
+        reg_d = _ensure_csr_int32(
+            bending_energy_hessian(
+                field_shape,
+                level_images.reference_voxel_sizes_mm,
+                disp_spacing,
+            )
+        )
+        assert reg_d is not None
+    reg_scale = (
+        cost.mean_squared_difference * level.regularization_weight / cost.voxel_count
+    )
+    block_indices = tuple((row, column) for row in range(3) for column in range(row, 3))
+    displacement_weights = tuple(
+        np.multiply(partials[row], partials[column], dtype=np.float64).reshape(
+            -1, order="F"
+        )[selected]
+        for row, column in block_indices
+    )
+
+    if not level.estimate_intensity:
+        if _cuda_block_builder is not None:
+            return _cuda_block_builder(
+                field_shape=field_shape,
+                disp_spacing=disp_spacing,
+                selected=selected,
+                disp_weights=displacement_weights,
+                reg_d=reg_d,
+                scale=scale,
+                reg_scale=reg_scale,
+                workers=workers,
+            )
+        pattern_d = _cached_separable_pattern(
+            field_shape, disp_spacing, disp_spacing, True
+        )
+        with numba_threads(workers):
+            weights_d = pack_selected_weights_xyzk(
+                field_shape, selected, displacement_weights
+            )
+            pair_d = separable_jtj_pair_values(weights_d, pattern_d)
+            disp_vals = _gather_csr_values(pair_d, pattern_d.pair_ids)
+        disp_vals *= scale
+        reg_d_scaled = reg_d.copy()
+        reg_d_scaled.data = reg_d.data * reg_scale
+        return FnirtBlockHessianCpu(
+            n_d=pattern_d.matrix_shape[0],
+            disp_vals=disp_vals,
+            indptr_d=pattern_d.indptr,
+            indices_d=pattern_d.indices,
+            reg_d=reg_d_scaled,
+            workers=workers,
+        )
+
+    reference = np.asarray(level_images.reference, dtype=np.float32)
+    weighted_reference = gradient.weighted_reference
+    if weighted_reference is None:
+        weighted_reference, _ = _fnirt_intensity_gradient_images_fsl_order(
+            reference,
+            np.zeros_like(reference),
+            mask,
+            np.asarray(intensity_mapping.bias_field, dtype=np.float32),
+            np.asarray(intensity_mapping.global_coefficients, dtype=np.float64),
+        )
+    weighted_reference_f64 = np.asarray(weighted_reference, dtype=np.float64)
+    bias_spacing = tuple(int(v) for v in intensity_mapping.bias_knot_spacing)
+    reg_b = _bias_regularization_csr
+    if reg_b is None:
+        reg_b = _ensure_csr_int32(
+            bending_energy_hessian(
+                field_shape,
+                level_images.reference_voxel_sizes_mm,
+                bias_spacing,
+            )
+        )
+        assert reg_b is not None
+    reg_b_scale = scale * 0.5 * bias_regularization_weight
+    local_weights = (
+        np.multiply(
+            weighted_reference_f64, weighted_reference_f64, dtype=np.float64
+        ).reshape(-1, order="F")[selected],
+    )
+    bias = np.asarray(intensity_mapping.bias_field, dtype=np.float64)
+    n_orders = intensity_mapping.global_coefficients.size
+    reference_flat_sel = reference.reshape(-1, order="F")[selected].astype(np.float64)
+    bias_flat_sel = bias.reshape(-1, order="F")[selected]
+    global_valid = np.empty((reference_flat_sel.size, n_orders), dtype=np.float64)
+    power = np.ones(reference_flat_sel.size, dtype=np.float64)
+    for order in range(n_orders):
+        global_valid[:, order] = bias_flat_sel * power
+        if order < n_orders - 1:
+            power *= reference_flat_sel
+    global_hessian = np.ascontiguousarray(global_valid.T @ global_valid, dtype=np.float64)
+    global_hessian *= scale
+
+    ref_f64 = reference.astype(np.float64)
+    bias_powers = []
+    ref_power = None
+    for order in range(n_orders):
+        if order == 0:
+            bias_powers.append(bias)
+        else:
+            ref_power = ref_f64 if order == 1 else ref_power * ref_f64
+            bias_powers.append(bias * ref_power)
+    local_global_weights = [
+        weighted_reference_f64 * bias_powers[order] for order in range(n_orders)
+    ]
+    local_global = _spline_projection_many(
+        local_global_weights,
+        selected,
+        reference.shape,
+        bias_spacing,
+        workers,
+    )
+    local_global = np.ascontiguousarray(local_global, dtype=np.float64)
+    local_global *= scale
+
+    cross_weights = tuple(
+        np.multiply(partial, weighted_reference_f64, dtype=np.float64).reshape(
+            -1, order="F"
+        )[selected]
+        for partial in partials
+    )
+    global_cross_weights = [
+        -(partial * bias_powers[order])
+        for partial in partials
+        for order in range(n_orders)
+    ]
+    projected = _spline_projection_many(
+        global_cross_weights,
+        selected,
+        reference.shape,
+        disp_spacing,
+        workers,
+    )
+    del bias_powers, ref_power
+    global_cross = np.empty((3, projected.shape[0], n_orders), dtype=np.float64)
+    for component in range(3):
+        global_cross[component] = projected[
+            :, component * n_orders : (component + 1) * n_orders
+        ]
+    # Weight already carries the negative sign to match evaluate_fnirt_hessian.
+    global_cross *= scale
+
+    if _cuda_block_builder is not None:
+        return _cuda_block_builder(
+            field_shape=field_shape,
+            disp_spacing=disp_spacing,
+            selected=selected,
+            disp_weights=displacement_weights,
+            reg_d=reg_d,
+            scale=scale,
+            reg_scale=reg_scale,
+            workers=workers,
+            bias_spacing=bias_spacing,
+            bias_weights=local_weights,
+            reg_b=reg_b,
+            reg_b_scale=reg_b_scale,
+            cross_weights=cross_weights,
+            local_global=local_global,
+            global_hessian=global_hessian,
+            global_cross=global_cross,
+        )
+
+    pattern_d = _cached_separable_pattern(
+        field_shape, disp_spacing, disp_spacing, True
+    )
+    pattern_b = _cached_separable_pattern(
+        field_shape, bias_spacing, bias_spacing, True
+    )
+    pattern_db = _cached_separable_pattern(
+        field_shape, disp_spacing, bias_spacing, False
+    )
+    with numba_threads(workers):
+        weights_d = pack_selected_weights_xyzk(
+            field_shape, selected, displacement_weights
+        )
+        pair_d = separable_jtj_pair_values(weights_d, pattern_d)
+        disp_vals = _gather_csr_values(pair_d, pattern_d.pair_ids)
+        weights_b = pack_selected_weights_xyzk(field_shape, selected, local_weights)
+        pair_b = separable_jtj_pair_values(weights_b, pattern_b)
+        bias_vals = _gather_csr_values(pair_b, pattern_b.pair_ids)
+        weights_db = pack_selected_weights_xyzk(field_shape, selected, cross_weights)
+        pair_db = separable_jtj_pair_values(weights_db, pattern_db)
+        cross_csr_vals = _gather_csr_values(pair_db, pattern_db.pair_ids)
+        cross_csc_vals = _gather_csr_values(pair_db, pattern_db.csc_pair_ids)
+    disp_vals *= scale
+    bias_vals *= scale
+    cross_csr_vals *= -scale
+    cross_csc_vals *= -scale
+    reg_d_scaled = reg_d.copy()
+    reg_d_scaled.data = reg_d.data * reg_scale
+    reg_b_scaled = reg_b.copy()
+    reg_b_scaled.data = reg_b.data * reg_b_scale
+    return FnirtBlockHessianCpu(
+        n_d=pattern_d.matrix_shape[0],
+        disp_vals=disp_vals,
+        indptr_d=pattern_d.indptr,
+        indices_d=pattern_d.indices,
+        reg_d=reg_d_scaled,
+        bias_vals=bias_vals,
+        indptr_b=pattern_b.indptr,
+        indices_b=pattern_b.indices,
+        reg_b=reg_b_scaled,
+        cross_csr_vals=cross_csr_vals,
+        indptr_db=pattern_db.indptr,
+        indices_db=pattern_db.indices,
+        cross_csc_vals=cross_csc_vals,
+        csc_indptr_db=pattern_db.csc_indptr,
+        csc_indices_db=pattern_db.csc_indices,
+        local_global=local_global,
+        global_hessian=global_hessian,
+        global_cross=global_cross,
+        workers=workers,
     )
 
 
@@ -2323,7 +2432,48 @@ class _FnirtLevelObjective:
         self._gradient_parameters: np.ndarray | None = None
         self._gradient_evaluation: FnirtGradientEvaluation | None = None
         self._displacement_regularization: csc_matrix | None = None
+        self._displacement_regularization_csr: csr_matrix | None = None
         self._bias_regularization: csc_matrix | None = None
+        self._bias_regularization_csr: csr_matrix | None = None
+
+    def _ensure_regularization(self, bias_knot_spacing: tuple[int, int, int]) -> None:
+        """Build and cache fixed bending-energy regularization matrices for this level."""
+
+        if self._displacement_regularization is not None:
+            return
+
+        def build_regularization(
+            spacing: tuple[int, int, int],
+        ) -> csc_matrix:
+            """Prepare a fixed regularization matrix reused across LM iterations within a level."""
+
+            return bending_energy_hessian(
+                self.level_images.reference.shape,
+                self.level_images.reference_voxel_sizes_mm,
+                spacing,
+            )
+
+        if self.level.estimate_intensity:
+            with ThreadPoolExecutor(max_workers=2) as executor:
+                displacement_future = executor.submit(
+                    build_regularization, self.displacement_knot_spacing
+                )
+                bias_future = executor.submit(build_regularization, bias_knot_spacing)
+                self._displacement_regularization = displacement_future.result()
+                self._bias_regularization = bias_future.result()
+            self._displacement_regularization_csr = _ensure_csr_int32(
+                self._displacement_regularization
+            )
+            self._bias_regularization_csr = _ensure_csr_int32(
+                self._bias_regularization
+            )
+        else:
+            self._displacement_regularization = build_regularization(
+                self.displacement_knot_spacing
+            )
+            self._displacement_regularization_csr = _ensure_csr_int32(
+                self._displacement_regularization
+            )
 
     def unpack(
         self, parameters: np.ndarray
@@ -2357,7 +2507,7 @@ class _FnirtLevelObjective:
                 strict=True,
             )
         )
-        displacement = _expand_fnirt_displacement_values(coefficients, *displacement_basis)
+        displacement = separable_expand_displacement(coefficients, *displacement_basis)
         if self.level.estimate_intensity:
             bias_start = 3 * self.displacement_size
             bias_coefficients = values[
@@ -2444,33 +2594,7 @@ class _FnirtLevelObjective:
             and np.array_equal(values, self._gradient_parameters)
             else None
         )
-        if self._displacement_regularization is None:
-
-            def build_regularization(
-                spacing: tuple[int, int, int],
-            ) -> csc_matrix:
-                """Prepare a fixed regularization matrix reused across LM iterations within a level."""
-
-                return bending_energy_hessian(
-                    self.level_images.reference.shape,
-                    self.level_images.reference_voxel_sizes_mm,
-                    spacing,
-                )
-
-            if self.level.estimate_intensity:
-                with ThreadPoolExecutor(max_workers=2) as executor:
-                    displacement_future = executor.submit(
-                        build_regularization, self.displacement_knot_spacing
-                    )
-                    bias_future = executor.submit(
-                        build_regularization, mapping.bias_knot_spacing
-                    )
-                    self._displacement_regularization = displacement_future.result()
-                    self._bias_regularization = bias_future.result()
-            else:
-                self._displacement_regularization = build_regularization(
-                    self.displacement_knot_spacing
-                )
+        self._ensure_regularization(mapping.bias_knot_spacing)
         evaluation = evaluate_fnirt_hessian(
             self.level_images,
             self.reference_affine,
@@ -2491,6 +2615,50 @@ class _FnirtLevelObjective:
         self._gradient_parameters = None
         self._gradient_evaluation = None
         return evaluation.hessian
+
+    def hessian_operator(self, parameters: np.ndarray):
+        """Return a block-structured Hessian operator when compatible, else sparse CSC."""
+
+        cuda_block_builder = None
+        if self._hessian_builder is not None:
+            cuda_block_builder = getattr(
+                self._hessian_builder, "build_block_operator", None
+            )
+            if cuda_block_builder is None:
+                return self.hessian(parameters)
+        coefficients, displacement, mapping = self.unpack(parameters)
+        values = np.asarray(parameters, dtype=np.float64)
+        cached_gradient = (
+            self._gradient_evaluation
+            if self._gradient_parameters is not None
+            and np.array_equal(values, self._gradient_parameters)
+            else None
+        )
+        self._ensure_regularization(mapping.bias_knot_spacing)
+        if self._displacement_regularization_csr is None or (
+            self.level.estimate_intensity and self._bias_regularization_csr is None
+        ):
+            return self.hessian(parameters)
+        operator = build_fnirt_hessian_operator(
+            self.level_images,
+            self.reference_affine,
+            self.moving_affine,
+            self.affine_matrix,
+            mapping,
+            self.level,
+            nonlinear_displacement=displacement,
+            displacement_coefficients=coefficients,
+            displacement_knot_spacing=self.displacement_knot_spacing,
+            bias_regularization_weight=self.bias_regularization_weight,
+            workers=self.workers,
+            _gradient_evaluation=cached_gradient,
+            _displacement_regularization_csr=self._displacement_regularization_csr,
+            _bias_regularization_csr=self._bias_regularization_csr,
+            _cuda_block_builder=cuda_block_builder,
+        )
+        self._gradient_parameters = None
+        self._gradient_evaluation = None
+        return operator
 
 
 def optimize_fnirt_level(
@@ -2546,17 +2714,18 @@ def optimize_fnirt_level(
             )
         )
     initial_parameters = np.concatenate(blocks)
-    result = fsl_levenberg_marquardt(
-        initial_parameters,
-        objective.cost,
-        objective.gradient,
-        objective.hessian,
-        max_iterations=level.maximum_iterations,
-        equation_tolerance=1.0e-3,
-        equation_max_iterations=500,
-        _csr_hessian=True,
-        progress=progress,
-    )
+    with numba_threads(workers):
+        result = fsl_levenberg_marquardt(
+            initial_parameters,
+            objective.cost,
+            objective.gradient,
+            objective.hessian_operator,
+            max_iterations=level.maximum_iterations,
+            equation_tolerance=1.0e-3,
+            equation_max_iterations=500,
+            _csr_hessian=True,
+            progress=progress,
+        )
     optimized_coefficients, _, optimized_mapping = objective.unpack(result.parameters)
     return FnirtLevelOptimization(
         displacement_coefficients=optimized_coefficients,
@@ -2599,7 +2768,7 @@ def _fnirt_full_jacobian_range(
     affine_matrix: np.ndarray,
     knot_spacing: tuple[int, int, int],
 ) -> tuple[float, float]:
-    """Reproduce ``fnirt_CF::JacobianRange``, including the initial affine."""
+    """Compute the full-grid Jacobian determinant range without storing a 5D tensor."""
 
     basis = tuple(
         spline_design_matrix(reference_shape[axis], knot_spacing[axis])
@@ -2609,12 +2778,10 @@ def _fnirt_full_jacobian_range(
         spline_design_matrix(reference_shape[axis], knot_spacing[axis], derivative=1)
         for axis in range(3)
     )
-    expand = (
-        _expand_fnirt_coefficients_parallel
-        if np.prod(reference_shape) >= 100_000
-        else _expand_fnirt_coefficients_serial
+    _, jacobian, _ = separable_expand_displacement_and_jacobian(
+        coefficients, *basis, *derivatives, return_jacobian_matrices=True
     )
-    _, jacobian = expand(coefficients, *basis, *derivatives)
+    assert jacobian is not None
     jacobian /= np.asarray(voxel_sizes_mm, dtype=np.float64)
     jacobian += np.linalg.inv(affine_matrix)[:3, :3]
     determinant = np.linalg.det(jacobian)
@@ -2656,33 +2823,15 @@ def _constrain_fnirt_warpfield(
             (extended - original) // 2
             for extended, original in zip(extended_shape, reference_shape, strict=True)
         )
-        basis = []
-        derivatives = []
-        for axis in range(3):
-            coordinates = (
-                np.arange(extended_shape[axis], dtype=np.float64) - offsets[axis]
+        basis = [
+            _spline_basis_at_coordinates(
+                np.arange(extended_shape[axis], dtype=np.float64) - offsets[axis],
+                current.shape[axis],
+                knot_spacing[axis],
             )
-            basis.append(
-                _spline_basis_at_coordinates(
-                    coordinates,
-                    current.shape[axis],
-                    knot_spacing[axis],
-                )
-            )
-            derivatives.append(
-                _spline_basis_at_coordinates(
-                    coordinates,
-                    current.shape[axis],
-                    knot_spacing[axis],
-                    derivative=1,
-                )
-            )
-        expand = (
-            _expand_fnirt_coefficients_parallel
-            if np.prod(extended_shape) >= 100_000
-            else _expand_fnirt_coefficients_serial
-        )
-        nonlinear, _ = expand(current, *basis, *derivatives)
+            for axis in range(3)
+        ]
+        nonlinear = separable_expand_displacement(current, *basis)
         sampling = np.diag((*voxel_sizes_mm, 1.0))
         affine_mapping = np.zeros((4, 4), dtype=np.float64)
         if np.max(np.abs(affine_matrix - np.eye(4, dtype=np.float64))) > 1.0e-6:
@@ -2749,12 +2898,12 @@ def _constrain_fnirt_warpfield(
 
 
 def _make_cuda_hessian_builder() -> _SplineHessianBuilder:
-    """每次运行独立持有后端，首次 Hessian 才导入 CUDA 模块。"""
+    """Hold one CUDA backend instance per run, importing lazily on first Hessian call."""
 
     backend = None
 
-    def build_blocks(*args, **kwargs) -> tuple[csc_matrix, ...]:
-        """CPU 进程池创建之前不触发 CUDA 初始化。"""
+    def _get_backend():
+        """Avoid initializing CUDA before CPU worker pools are created."""
 
         nonlocal backend
         if backend is None:
@@ -2765,8 +2914,15 @@ def _make_cuda_hessian_builder() -> _SplineHessianBuilder:
                     "CUDA Hessian dependencies are unavailable; no CPU fallback"
                 ) from error
             backend = CudaHessianBackend()
-        return backend(*args, **kwargs)
+        return backend
 
+    def build_blocks(*args, **kwargs) -> tuple[csc_matrix, ...]:
+        return _get_backend()(*args, **kwargs)
+
+    def build_block_operator(**kwargs):
+        return _get_backend().build_block_operator(**kwargs)
+
+    build_blocks.build_block_operator = build_block_operator  # type: ignore[attr-defined]
     return build_blocks
 
 
@@ -2782,8 +2938,10 @@ def run_simnibs46_fnirt(
     workers: int = 1,
     progress: Callable[[int, str, int, int, float | None], None] | None = None,
     hessian_device: str = "cpu",
+    return_jacobian_matrices: bool = True,
+    expand_bias_field: bool = True,
 ) -> FnirtRunResult:
-    """在指定线程上限内执行 FNIRT，并恢复调用者原来的 Numba 线程数。"""
+    """Run SimNIBS 4.6 FNIRT under a thread-safe Numba worker cap."""
 
     if not isinstance(workers, (int, np.integer)) or workers < 1:
         raise ValueError("workers must be a positive integer")
@@ -2792,9 +2950,7 @@ def run_simnibs46_fnirt(
     hessian_builder = (
         _make_cuda_hessian_builder() if hessian_device == "cuda" else None
     )
-    previous_workers = get_num_threads()
-    try:
-        set_available_numba_threads(workers)
+    with numba_threads(workers):
         return _run_simnibs46_fnirt(
             reference,
             moving,
@@ -2806,9 +2962,9 @@ def run_simnibs46_fnirt(
             workers=workers,
             progress=progress,
             _hessian_builder=hessian_builder,
+            return_jacobian_matrices=return_jacobian_matrices,
+            expand_bias_field=expand_bias_field,
         )
-    finally:
-        set_num_threads(previous_workers)
 
 
 def _run_simnibs46_fnirt(
@@ -2823,6 +2979,8 @@ def _run_simnibs46_fnirt(
     workers: int = 1,
     progress: Callable[[int, str, int, int, float | None], None] | None = None,
     _hessian_builder: _SplineHessianBuilder | None = None,
+    return_jacobian_matrices: bool = True,
+    expand_bias_field: bool = True,
 ) -> FnirtRunResult:
     """Run the exact four-level FNIRT schedule used by SimNIBS 4.6."""
 
@@ -2849,9 +3007,12 @@ def _run_simnibs46_fnirt(
         canonical_runner = (
             run_simnibs46_fnirt if _hessian_builder is None else _run_simnibs46_fnirt
         )
-        canonical_options = (
-            {} if _hessian_builder is None else {"_hessian_builder": _hessian_builder}
-        )
+        canonical_options: dict[str, object] = {
+            "return_jacobian_matrices": return_jacobian_matrices,
+            "expand_bias_field": expand_bias_field,
+        }
+        if _hessian_builder is not None:
+            canonical_options["_hessian_builder"] = _hessian_builder
         canonical = canonical_runner(
             (
                 np.flip(reference_values, axis=0).copy()
@@ -2901,12 +3062,14 @@ def _run_simnibs46_fnirt(
         public_mapping = FnirtIntensityMapping(
             global_coefficients=canonical.intensity_mapping.global_coefficients,
             bias_coefficients=canonical.intensity_mapping.bias_coefficients,
-            bias_field=np.flip(
-                canonical.intensity_mapping.bias_field, axis=0
-            ).copy(),
+            bias_field=(
+                np.flip(canonical.intensity_mapping.bias_field, axis=0).copy()
+                if canonical.intensity_mapping.bias_field.size > 0
+                else canonical.intensity_mapping.bias_field
+            ),
             bias_knot_spacing=canonical.intensity_mapping.bias_knot_spacing,
         )
-        # 两次展开使用同一 float64 系数；只翻转已算出的非线性部分。
+        # Flip the already-expanded nonlinear displacement without recomputing it.
         public_nonlinear = np.flip(
             canonical.expansion.nonlinear_displacement, axis=0
         ).copy()
@@ -2915,13 +3078,16 @@ def _run_simnibs46_fnirt(
             reference_transform,
             affine,
         )
+        public_jacobian = (
+            None
+            if canonical.expansion.nonlinear_jacobian is None
+            else np.flip(canonical.expansion.nonlinear_jacobian, axis=0).copy()
+        )
         public_expansion = FnirtWarpExpansion(
             nonlinear_displacement=public_nonlinear,
             affine_displacement=public_affine,
             displacement=public_nonlinear + public_affine,
-            nonlinear_jacobian=np.flip(
-                canonical.expansion.nonlinear_jacobian, axis=0
-            ).copy(),
+            nonlinear_jacobian=public_jacobian,
             nonlinear_jacobian_determinant=np.flip(
                 canonical.expansion.nonlinear_jacobian_determinant, axis=0
             ).copy(),
@@ -2958,15 +3124,17 @@ def _run_simnibs46_fnirt(
             dtype=np.float64,
         )
         bias_spacing = fsl_fnirt_bias_knot_spacing(voxel_sizes, 1)
-        bias_coefficients = fit_spline_coefficients(
-            np.ones(full_shape, dtype=np.float32), bias_spacing
-        )
+        bias_coefficients = _fit_ones_spline_coefficients(full_shape, bias_spacing)
         mapping = FnirtIntensityMapping(
             global_coefficients=np.asarray(
                 [0.0, 1.0, 0.0, 0.0, 0.0], dtype=np.float64
             ),
             bias_coefficients=bias_coefficients,
-            bias_field=np.ones(full_shape, dtype=np.float32),
+            bias_field=(
+                np.ones(full_shape, dtype=np.float32)
+                if expand_bias_field
+                else None
+            ),
             bias_knot_spacing=bias_spacing,
         )
         expansion = expand_fnirt_coefficients(
@@ -2975,6 +3143,7 @@ def _run_simnibs46_fnirt(
             reference_transform,
             affine,
             knot_spacing=displacement_spacing,
+            return_jacobian_matrices=return_jacobian_matrices,
         )
         return FnirtRunResult(
             coefficients=coefficients,
@@ -2987,24 +3156,37 @@ def _run_simnibs46_fnirt(
     mapping: FnirtIntensityMapping | None = None
     previous_images: FnirtLevelImages | None = None
     previous_spacing: tuple[int, int, int] | None = None
+    previous_level: FnirtLevel | None = None
     level_results = []
     jacobian_ranges = []
     for level_index, level in enumerate(SIMNIBS46_FNIRT_LEVELS, start=1):
         if progress is not None:
             progress(level_index, "prepare", 0, 1, None)
-        level_images = prepare_fnirt_level_images(
-            prepared,
-            voxel_sizes,
-            level,
-            moving_voxel_sizes_mm=moving_voxel_sizes,
+        same_grid_and_smoothing = (
+            previous_level is not None
+            and previous_images is not None
+            and level.subsampling == previous_level.subsampling
+            and level.input_fwhm_mm == previous_level.input_fwhm_mm
+            and level.reference_fwhm_mm == previous_level.reference_fwhm_mm
         )
+        if same_grid_and_smoothing:
+            assert previous_images is not None
+            # Reuse smoothed images and unchanged coefficients (FSL fnirt.cpp:240-245).
+            level_images = previous_images
+        else:
+            level_images = prepare_fnirt_level_images(
+                prepared,
+                voxel_sizes,
+                level,
+                moving_voxel_sizes_mm=moving_voxel_sizes,
+            )
         if coefficients is None:
             coefficient_shape = fsl_coefficient_shape(
                 level_images.reference.shape, displacement_spacing
             )
             coefficients = np.zeros(coefficient_shape + (3,), dtype=np.float64)
             mapping = initialize_fnirt_intensity_mapping(full_shape, voxel_sizes, level)
-        else:
+        elif not same_grid_and_smoothing:
             assert previous_images is not None
             assert mapping is not None
             assert previous_spacing is not None
@@ -3045,7 +3227,7 @@ def _run_simnibs46_fnirt(
                     bias_coefficients,
                     level_images.reference.shape,
                     new_bias_spacing,
-                ).astype(np.float32),
+                ),
                 bias_knot_spacing=new_bias_spacing,
             )
         if progress is not None:
@@ -3116,6 +3298,7 @@ def _run_simnibs46_fnirt(
         level_results.append(result)
         previous_images = level_images
         previous_spacing = mapping.bias_knot_spacing
+        previous_level = level
     assert coefficients is not None
     assert mapping is not None
     assert previous_images is not None
@@ -3147,9 +3330,13 @@ def _run_simnibs46_fnirt(
     full_mapping = FnirtIntensityMapping(
         global_coefficients=mapping.global_coefficients.copy(),
         bias_coefficients=full_bias_coefficients,
-        bias_field=expand_spline_coefficients(
-            full_bias_coefficients, full_shape, full_bias_spacing
-        ).astype(np.float32),
+        bias_field=(
+            expand_spline_coefficients(
+                full_bias_coefficients, full_shape, full_bias_spacing
+            )
+            if expand_bias_field
+            else np.empty((0, 0, 0), dtype=np.float64)
+        ),
         bias_knot_spacing=full_bias_spacing,
     )
     expansion = expand_fnirt_coefficients(
@@ -3158,6 +3345,7 @@ def _run_simnibs46_fnirt(
         reference_transform,
         affine,
         knot_spacing=displacement_spacing,
+        return_jacobian_matrices=return_jacobian_matrices,
     )
     return FnirtRunResult(
         coefficients=full_coefficients,
@@ -3211,8 +3399,8 @@ def prepare_fnirt_images(
     fixed_mean = fsl_spm_like_mean(fixed)
     source_mean = fsl_spm_like_mean(source)
     return FnirtPreparedImages(
-        reference=np.multiply(fixed, np.float32(100.0 / fixed_mean), dtype=np.float32),
-        moving=np.multiply(source, np.float32(100.0 / source_mean), dtype=np.float32),
+        reference=np.multiply(fixed, 100.0 / fixed_mean, dtype=np.float32, casting="unsafe"),
+        moving=np.multiply(source, 100.0 / source_mean, dtype=np.float32, casting="unsafe"),
         reference_mask=fixed_mask,
         moving_mask=source_mask,
         reference_mean=fixed_mean,
@@ -3380,170 +3568,6 @@ def warp_fnirt_moving(
     )
 
 
-@njit(cache=True)
-def _fnirt_axis_support_ranges(
-    basis: np.ndarray, derivative: np.ndarray
-) -> tuple[np.ndarray, np.ndarray]:
-    """保存函数/导数支持域边界，保留区间内原系数遍历顺序。"""
-
-    starts = np.empty(basis.shape[0], dtype=np.int64)
-    stops = np.empty(basis.shape[0], dtype=np.int64)
-    for voxel in range(basis.shape[0]):
-        start = basis.shape[1]
-        stop = 0
-        for coefficient in range(basis.shape[1]):
-            if basis[voxel, coefficient] != 0.0 or derivative[voxel, coefficient] != 0.0:
-                start = min(start, coefficient)
-                stop = coefficient + 1
-        starts[voxel] = start
-        stops[voxel] = stop
-    return starts, stops
-
-
-@njit(cache=True)
-def _expand_fnirt_coefficients_serial(
-    coefficients: np.ndarray,
-    basis_x: np.ndarray,
-    basis_y: np.ndarray,
-    basis_z: np.ndarray,
-    derivative_x: np.ndarray,
-    derivative_y: np.ndarray,
-    derivative_z: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray]:
-    """仅遍历样条支持域，保留每体素的 FSL 系数规约顺序。"""
-
-    nx, ny, nz = basis_x.shape[0], basis_y.shape[0], basis_z.shape[0]
-    starts_x, stops_x = _fnirt_axis_support_ranges(basis_x, derivative_x)
-    starts_y, stops_y = _fnirt_axis_support_ranges(basis_y, derivative_y)
-    starts_z, stops_z = _fnirt_axis_support_ranges(basis_z, derivative_z)
-    field = np.empty((nx, ny, nz, 3), dtype=np.float64)
-    gradient = np.empty((nx, ny, nz, 3, 3), dtype=np.float64)
-    for voxel in range(nx * ny * nz):
-        voxel_x = voxel // (ny * nz)
-        voxel_y = (voxel // nz) % ny
-        voxel_z = voxel % nz
-        for component in range(3):
-            value = 0.0
-            dx = 0.0
-            dy = 0.0
-            dz = 0.0
-            for coefficient_z in range(starts_z[voxel_z], stops_z[voxel_z]):
-                weight_z = basis_z[voxel_z, coefficient_z]
-                dweight_z = derivative_z[voxel_z, coefficient_z]
-                if weight_z == 0.0 and dweight_z == 0.0:
-                    continue
-                for coefficient_y in range(starts_y[voxel_y], stops_y[voxel_y]):
-                    weight_y = basis_y[voxel_y, coefficient_y]
-                    dweight_y = derivative_y[voxel_y, coefficient_y]
-                    weight_zy = weight_z * weight_y
-                    dweight_zy = weight_z * dweight_y
-                    dz_weight_y = dweight_z * weight_y
-                    if weight_zy == 0.0 and dweight_zy == 0.0 and dz_weight_y == 0.0:
-                        continue
-                    for coefficient_x in range(starts_x[voxel_x], stops_x[voxel_x]):
-                        coefficient = coefficients[
-                            coefficient_x, coefficient_y, coefficient_z, component
-                        ]
-                        weight_x = basis_x[voxel_x, coefficient_x]
-                        value += coefficient * (weight_zy * weight_x)
-                        dx += coefficient * (
-                            weight_zy * derivative_x[voxel_x, coefficient_x]
-                        )
-                        dy += coefficient * (dweight_zy * weight_x)
-                        dz += coefficient * (dz_weight_y * weight_x)
-            field[voxel_x, voxel_y, voxel_z, component] = value
-            gradient[voxel_x, voxel_y, voxel_z, component, 0] = dx
-            gradient[voxel_x, voxel_y, voxel_z, component, 1] = dy
-            gradient[voxel_x, voxel_y, voxel_z, component, 2] = dz
-    return field, gradient
-
-
-@njit(cache=True)
-def _fnirt_axis_packed_support(
-    basis: np.ndarray, derivative: np.ndarray
-) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """按原系数顺序打包函数与导数的非零支持，不改变浮点值。"""
-
-    counts = np.zeros(basis.shape[0], dtype=np.int64)
-    width = 0
-    for voxel in range(basis.shape[0]):
-        for coefficient in range(basis.shape[1]):
-            if basis[voxel, coefficient] != 0.0 or derivative[voxel, coefficient] != 0.0:
-                counts[voxel] += 1
-        width = max(width, counts[voxel])
-    indices = np.zeros((basis.shape[0], width), dtype=np.int64)
-    values = np.zeros((basis.shape[0], width), dtype=np.float64)
-    derivatives = np.zeros((basis.shape[0], width), dtype=np.float64)
-    for voxel in range(basis.shape[0]):
-        position = 0
-        for coefficient in range(basis.shape[1]):
-            if basis[voxel, coefficient] != 0.0 or derivative[voxel, coefficient] != 0.0:
-                indices[voxel, position] = coefficient
-                values[voxel, position] = basis[voxel, coefficient]
-                derivatives[voxel, position] = derivative[voxel, coefficient]
-                position += 1
-    return indices, values, derivatives, counts
-
-
-@njit(cache=True, parallel=True)
-def _expand_fnirt_coefficients_parallel(
-    coefficients: np.ndarray,
-    basis_x: np.ndarray,
-    basis_y: np.ndarray,
-    basis_z: np.ndarray,
-    derivative_x: np.ndarray,
-    derivative_y: np.ndarray,
-    derivative_z: np.ndarray,
-) -> tuple[np.ndarray, np.ndarray]:
-    """使用打包支持域并行独立体素，保留列主序系数规约与行主序输出。"""
-
-    nx, ny, nz = basis_x.shape[0], basis_y.shape[0], basis_z.shape[0]
-    xi, xb, xd, xc = _fnirt_axis_packed_support(basis_x, derivative_x)
-    yi, yb, yd, yc = _fnirt_axis_packed_support(basis_y, derivative_y)
-    zi, zb, zd, zc = _fnirt_axis_packed_support(basis_z, derivative_z)
-    field = np.empty((nx, ny, nz, 3), dtype=np.float64)
-    gradient = np.empty((nx, ny, nz, 3, 3), dtype=np.float64)
-    for voxel in prange(nx * ny * nz):
-        voxel_x = voxel // (ny * nz)
-        voxel_y = (voxel // nz) % ny
-        voxel_z = voxel % nz
-        for component in range(3):
-            value = 0.0
-            dx = 0.0
-            dy = 0.0
-            dz = 0.0
-            for position_z in range(zc[voxel_z]):
-                coefficient_z = zi[voxel_z, position_z]
-                weight_z = zb[voxel_z, position_z]
-                dweight_z = zd[voxel_z, position_z]
-                for position_y in range(yc[voxel_y]):
-                    coefficient_y = yi[voxel_y, position_y]
-                    weight_y = yb[voxel_y, position_y]
-                    dweight_y = yd[voxel_y, position_y]
-                    weight_zy = weight_z * weight_y
-                    dweight_zy = weight_z * dweight_y
-                    dz_weight_y = dweight_z * weight_y
-                    if weight_zy == 0.0 and dweight_zy == 0.0 and dz_weight_y == 0.0:
-                        continue
-                    for position_x in range(xc[voxel_x]):
-                        coefficient_x = xi[voxel_x, position_x]
-                        coefficient = coefficients[
-                            coefficient_x, coefficient_y, coefficient_z, component
-                        ]
-                        weight_x = xb[voxel_x, position_x]
-                        value += coefficient * (weight_zy * weight_x)
-                        dx += coefficient * (
-                            weight_zy * xd[voxel_x, position_x]
-                        )
-                        dy += coefficient * (dweight_zy * weight_x)
-                        dz += coefficient * (dz_weight_y * weight_x)
-            field[voxel_x, voxel_y, voxel_z, component] = value
-            gradient[voxel_x, voxel_y, voxel_z, component, 0] = dx
-            gradient[voxel_x, voxel_y, voxel_z, component, 1] = dy
-            gradient[voxel_x, voxel_y, voxel_z, component, 2] = dz
-    return field, gradient
-
-
 def fsl_fnirt_full_resolution_knot_spacing(
     voxel_sizes_mm: tuple[float, float, float],
     *,
@@ -3598,7 +3622,7 @@ def _fnirt_affine_displacement(
 
 @njit(cache=True, parallel=True, fastmath=False)
 def _fnirt_affine_displacement_values(shape, mapping):
-    """融合逐体素仿射展开，保留三项乘加括号，省去广播临时数组。"""
+    """Fuse per-voxel affine displacement expansion without broadcast temporaries."""
 
     nx, ny, nz = shape
     output = np.empty(shape + (3,), dtype=np.float64)
@@ -3619,7 +3643,7 @@ def _fnirt_expansion_inputs(
     coefficients, reference_shape, reference_affine, affine_matrix,
     knot_spacing, warp_resolution_mm, final_subsampling,
 ):
-    """两种展开共用原始形状、几何与系数检查，保留所有拒绝条件。"""
+    """Validate shapes, geometry, and coefficients shared by both expansion paths."""
 
     target_shape = tuple(int(value) for value in reference_shape)
     if len(target_shape) != 3 or any(value < 2 for value in target_shape):
@@ -3648,51 +3672,18 @@ def _fnirt_expansion_inputs(
     return values, target_shape, reference, affine, voxel_sizes, spacing
 
 
-@njit(cache=True, parallel=True, fastmath=False)
-def _expand_fnirt_displacement_values(coefficients, basis_x, basis_y, basis_z):
-    """只展开位移值，保留每分量 z/y/x 系数累加及乘法括号。"""
-
-    nx, ny, nz = basis_x.shape[0], basis_y.shape[0], basis_z.shape[0]
-    xi, xb, _, xc = _fnirt_axis_packed_support(basis_x, np.zeros_like(basis_x))
-    yi, yb, _, yc = _fnirt_axis_packed_support(basis_y, np.zeros_like(basis_y))
-    zi, zb, _, zc = _fnirt_axis_packed_support(basis_z, np.zeros_like(basis_z))
-    field = np.empty((nx, ny, nz, 3), dtype=np.float64)
-    for voxel in prange(nx * ny * nz):
-        x = voxel // (ny * nz)
-        y = (voxel // nz) % ny
-        z = voxel % nz
-        value_x = 0.0
-        value_y = 0.0
-        value_z = 0.0
-        for pz in range(zc[z]):
-            cz = zi[z, pz]
-            for py in range(yc[y]):
-                cy = yi[y, py]
-                weight_zy = zb[z, pz] * yb[y, py]
-                for px in range(xc[x]):
-                    cx = xi[x, px]
-                    kernel = weight_zy * xb[x, px]
-                    value_x += coefficients[cx, cy, cz, 0] * kernel
-                    value_y += coefficients[cx, cy, cz, 1] * kernel
-                    value_z += coefficients[cx, cy, cz, 2] * kernel
-        field[x, y, z, 0] = value_x
-        field[x, y, z, 1] = value_y
-        field[x, y, z, 2] = value_z
-    return field
-
-
 def _expand_fnirt_displacement(
     coefficients, reference_shape, reference_affine, affine_matrix, *,
     knot_spacing=None, warp_resolution_mm=10.0, final_subsampling=2,
 ):
-    """physical PPD 仅需完整位移，不计算后续不会消费的解析 Jacobian。"""
+    """Expand only the dense displacement field via separable 1D passes."""
 
     values, shape, reference, affine, _, spacing = _fnirt_expansion_inputs(
         coefficients, reference_shape, reference_affine, affine_matrix,
         knot_spacing, warp_resolution_mm, final_subsampling,
     )
     basis = tuple(spline_design_matrix(shape[axis], spacing[axis]) for axis in range(3))
-    nonlinear = _expand_fnirt_displacement_values(values, *basis)
+    nonlinear = separable_expand_displacement(values, *basis)
     if np.linalg.det(reference[:3, :3]) > 0:
         nonlinear = np.flip(nonlinear, axis=0).copy()
     return nonlinear + _fnirt_affine_displacement(shape, reference, affine)
@@ -3707,21 +3698,19 @@ def expand_fnirt_coefficients(
     knot_spacing: tuple[int, int, int] | None = None,
     warp_resolution_mm: float = 10.0,
     final_subsampling: int = 2,
+    return_jacobian_matrices: bool = True,
 ) -> FnirtWarpExpansion:
-    """Expand an FSL cubic coefficient warp without changing its arithmetic.
+    """Expand an FSL cubic coefficient warp via separable 1D B-spline passes.
 
-    The returned dense displacement includes the inverse affine contribution
-    used by ``FnirtFileReader``.  The analytic Jacobian and determinant contain
-    only the nonlinear spline contribution, matching FNIRT ``--jout`` and
-    ``SaveJacobian``.  Tensor PPD must instead differentiate ``displacement``
-    because VECREG operates on the complete pull field.
+    When ``return_jacobian_matrices=False``, the full 5D nonlinear Jacobian
+    tensor is not allocated; ``nonlinear_jacobian`` is set to ``None`` while
+    ``nonlinear_jacobian_determinant`` is computed slab-by-slab.
     """
 
     values, target_shape, reference, affine, voxel_sizes, spacing = _fnirt_expansion_inputs(
         coefficients, reference_shape, reference_affine, affine_matrix,
         knot_spacing, warp_resolution_mm, final_subsampling,
     )
-
     basis = tuple(
         spline_design_matrix(target_shape[axis], spacing[axis]) for axis in range(3)
     )
@@ -3729,24 +3718,21 @@ def expand_fnirt_coefficients(
         spline_design_matrix(target_shape[axis], spacing[axis], derivative=1)
         for axis in range(3)
     )
-    expand = (
-        _expand_fnirt_coefficients_parallel
-        if np.prod(target_shape) >= 100_000
-        else _expand_fnirt_coefficients_serial
+    flip_x = bool(np.linalg.det(reference[:3, :3]) > 0)
+    nonlinear, nonlinear_jacobian, determinant = separable_expand_displacement_and_jacobian(
+        values,
+        *basis,
+        *derivatives,
+        voxel_sizes_mm=voxel_sizes,
+        flip_x=flip_x,
+        return_jacobian_matrices=return_jacobian_matrices,
     )
-    nonlinear, nonlinear_jacobian = expand(values, *basis, *derivatives)
-    if np.linalg.det(reference[:3, :3]) > 0:
-        nonlinear = np.flip(nonlinear, axis=0).copy()
-        nonlinear_jacobian = np.flip(nonlinear_jacobian, axis=0).copy()
-    nonlinear_jacobian /= np.asarray(voxel_sizes, dtype=np.float64)
-    for axis in range(3):
-        nonlinear_jacobian[..., axis, axis] += 1.0
     affine_displacement = _fnirt_affine_displacement(target_shape, reference, affine)
     return FnirtWarpExpansion(
         nonlinear_displacement=nonlinear,
         affine_displacement=affine_displacement,
         displacement=nonlinear + affine_displacement,
         nonlinear_jacobian=nonlinear_jacobian,
-        nonlinear_jacobian_determinant=np.linalg.det(nonlinear_jacobian),
+        nonlinear_jacobian_determinant=determinant,
         knot_spacing=spacing,
     )

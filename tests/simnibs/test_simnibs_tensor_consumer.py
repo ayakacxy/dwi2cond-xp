@@ -18,7 +18,7 @@ from dwi2cond_xp.simnibs.adapter import (
 
 
 def _tensor_input(path: Path, angle: float = 45.0) -> tuple[Path, np.ndarray]:
-    """构建含空间变化及不同组织张量的非等距倾斜网格。"""
+    """Build an oblique anisotropic mesh with spatially varying tissue tensors."""
 
     radians = np.deg2rad(angle)
     rotation = np.array([[np.cos(radians), -np.sin(radians), 0],
@@ -84,7 +84,7 @@ def test_function_clone_does_not_change_original_globals():
 
 
 def _guard_cond(mesh, cond_list, anisotropy_volume=None, **kwargs):
-    """最小第三方接口替身仅用于拒绝及标量转发测试。"""
+    """Minimal third-party stub used solely for rejection and scalar-forwarding tests."""
     if anisotropy_volume is None:
         return np.asarray(cond_list)
     return _get_sorted_eigenv(anisotropy_volume)  # noqa: F821
@@ -95,7 +95,7 @@ def _guard_consumer_method(self, *args, **kwargs):
 
 
 def _install_guard_simnibs(monkeypatch, *, version="4.6.0", cond=None, valid_globals=True):
-    """隔离模拟模块，保证错误路径测试不修改真实 SimNIBS 的全局方法。"""
+    """Isolate stub modules so error-path tests never mutate real SimNIBS globals."""
     simnibs_module = ModuleType("simnibs")
     simnibs_module.__version__ = version
     cond_module = ModuleType("simnibs.utils.cond_utils")
@@ -173,7 +173,7 @@ def test_consumer_scalar_call_without_anisotropy_keeps_values(tmp_path, monkeypa
     fake_simnibs, original_method = _install_guard_simnibs(monkeypatch)
     consumer = fake_simnibs.sim_struct.SimuList()
     report = bind_simnibs_tensor_consumer(consumer, source, eigensystem_mode=eigensystem_mode)
-    # 标量路径没有 affine 或 anisotropy_volume，不得触发物理张量变换。
+    # Scalar path has no affine or anisotropy_volume and must not trigger tensor transforms.
     np.testing.assert_array_equal(consumer.cond2elmdata(object(), [0.126, 0.275]), [0.126, 0.275])
     assert consumer.cond2elmdata.__func__ is not original_method
     assert fake_simnibs.sim_struct.SimuList.cond2elmdata is original_method
@@ -188,7 +188,7 @@ def test_consumer_rejects_tensor_image_with_wrong_components(tmp_path):
 
 
 def test_literal_consumer_binding_leaves_instance_and_source_unchanged(tmp_path, monkeypatch):
-    """两个 literal 选项同时启用时，消费实例保持上游原方法。"""
+    """When both literal options are enabled, keep the upstream consumer methods."""
     source, _ = _tensor_input(tmp_path / "tensor.nii.gz")
     original_bytes = source.read_bytes()
     fake_simnibs, original_method = _install_guard_simnibs(monkeypatch)
@@ -204,7 +204,7 @@ def test_literal_consumer_binding_leaves_instance_and_source_unchanged(tmp_path,
 
 
 def _oracle_consumer_method(self, mesh):
-    """接口替身直接交付已采样张量，不模拟网格采样或 FEM。"""
+    """Stub returns pre-sampled tensors directly without simulating meshing or FEM."""
     return simnibs.utils.cond_utils.cond2elmdata(  # noqa: F821
         mesh, self.cond_values, anisotropy_volume=self.sampled_tensors,
         affine=self.sampled_affine,
@@ -212,7 +212,7 @@ def _oracle_consumer_method(self, mesh):
 
 
 def _oracle_leadfield_run(self, w_elec):
-    """保留上游静态调用形态，仅检验实例消费路由。"""
+    """Preserve the upstream static call shape while testing instance consumer routing."""
     return SimuList.cond2elmdata(self, w_elec)  # noqa: F821
 
 
@@ -221,7 +221,7 @@ def _oracle_leadfield_run(self, w_elec):
 def test_consumer_adapter_math_and_static_route_without_simnibs(
     tmp_path, monkeypatch, basis_mode, eigensystem_mode,
 ):
-    """以显式基底及 NumPy 谱验证适配数学，不声称替身是上游 A/B。"""
+    """Validate adapter math against explicit bases and NumPy spectra."""
     source, tensors = _tensor_input(tmp_path / "tensor.nii.gz", angle=45.0)
     source_bytes = source.read_bytes()
     sampled = tensors.reshape(-1, 3, 3)[[0, 62, 124]].copy()
@@ -236,7 +236,7 @@ def test_consumer_adapter_math_and_static_route_without_simnibs(
         return values[:, ::-1], vectors[:, :, ::-1]
 
     def cond_interface(mesh, cond_list, anisotropy_volume=None, affine=None, correct_FSL=True):
-        # 接口替身只含显式 literal 基底和谱入口，不运行第三方组织缩放。
+        # Stub exposes only explicit literal basis and spectrum hooks without tissue scaling.
         forwarded.append((mesh, bool(correct_FSL)))
         matrices = np.asarray(anisotropy_volume, dtype=float)
         if correct_FSL:
@@ -298,7 +298,7 @@ def test_consumer_adapter_math_and_static_route_without_simnibs(
 @pytest.mark.parametrize("angle", [45.0, 90.0])
 @pytest.mark.parametrize("tensor_kind", ["anisotropic", "isotropic"])
 def test_real_simnibs_consumers_match_physical_cond2elmdata(tmp_path, mode, angle, tensor_kind):
-    """真实网格、SESSION 准备及 leadfield 静态消费调用逐元素验证。"""
+    """Verify elementwise parity for real meshing, SESSION prep, and static leadfield calls."""
 
     from simnibs import sim_struct
     from simnibs.mesh_tools import mesh_io
@@ -313,7 +313,7 @@ def test_real_simnibs_consumers_match_physical_cond2elmdata(tmp_path, mode, angl
         nib.save(nib.Nifti1Image(matrix_to_tensor6(tensors), image.affine), source)
         image = nib.load(source)
     original_bytes = source.read_bytes()
-    # 用两套四面体在不同组织及不同插值位置测试完整九分量输出。
+    # Exercise all nine components across two tetrahedra in different tissues and points.
     points = np.array([[1, 1, 1], [2, 1, 1], [1, 2, 1], [1, 1, 2],
                        [2, 2, 2], [3, 2, 2], [2, 3, 2], [2, 2, 3]], dtype=float)
     world = points @ image.affine[:3, :3].T + image.affine[:3, 3]

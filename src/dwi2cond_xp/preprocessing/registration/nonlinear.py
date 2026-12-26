@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from collections.abc import Callable
-from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import json
+import math
 import os
 from pathlib import Path
 import shutil
@@ -13,10 +14,11 @@ import time
 
 import nibabel as nib
 import numpy as np
-from scipy.ndimage import map_coordinates
+from numba import njit, prange
 
 from dwi2cond_xp.core.io import NiftiWriter
-from dwi2cond_xp.core.tensor import decompose_tensor6
+from dwi2cond_xp.core.runtime import numba_threads
+from dwi2cond_xp.core.tensor import _eigh3_jacobi_f64, decompose_tensor6
 from dwi2cond_xp.core.transforms import fsl_voxel_to_scaled_mm
 
 
@@ -26,8 +28,8 @@ class NonlinearTensorResult:
 
     tensor: np.ndarray
     valid_mask: np.ndarray
-    backward_jacobian: np.ndarray
-    forward_jacobian: np.ndarray
+    backward_jacobian: np.ndarray | None
+    forward_jacobian: np.ndarray | None
     backward_jacobian_determinant: np.ndarray
     fold_mask: np.ndarray
     near_singular_mask: np.ndarray
@@ -62,20 +64,19 @@ def _matrix_to_tensor6(matrix: np.ndarray) -> np.ndarray:
 
 
 def fsl_displacement_gradient(displacement: np.ndarray) -> np.ndarray:
-    """Differentiate a relative-mm FNIRT field like ``vecreg::sjgradient``.
+    """Differentiate a relative-mm FNIRT field using float64 finite differences.
 
-    The result is indexed as ``[..., displacement_component, voxel_axis]``.
-    FSL differentiates per target voxel, without dividing by voxel dimensions.
+    Indexed as ``[..., displacement_component, voxel_axis]`` per target voxel.
     """
 
-    values = np.asarray(displacement, dtype=np.float32)
+    values = np.asarray(displacement, dtype=np.float64)
     if values.ndim != 4 or values.shape[-1] != 3:
         raise ValueError("displacement must have shape (x, y, z, 3)")
     if any(size < 2 for size in values.shape[:3]) or not np.all(np.isfinite(values)):
         raise ValueError(
             "displacement must be finite with at least two voxels per axis"
         )
-    gradient = np.empty(values.shape[:3] + (3, 3), dtype=np.float32)
+    gradient = np.empty(values.shape[:3] + (3, 3), dtype=np.float64)
     for component in range(3):
         field = values[..., component]
         for axis in range(3):
@@ -90,17 +91,15 @@ def fsl_displacement_gradient(displacement: np.ndarray) -> np.ndarray:
             upper[axis] = slice(2, None)
             interior = [slice(None)] * 3
             interior[axis] = slice(1, -1)
-            destination[tuple(interior)] = np.float32(
-                (field[tuple(upper)] - field[tuple(lower)]) / np.float32(2.0)
-            )
+            destination[tuple(interior)] = (
+                field[tuple(upper)] - field[tuple(lower)]
+            ) * 0.5
             edge0[axis] = 0
             edge1[axis] = 1
-            destination[tuple(edge0)] = np.float32(
-                field[tuple(edge1)] - field[tuple(edge0)]
-            )
+            destination[tuple(edge0)] = field[tuple(edge1)] - field[tuple(edge0)]
             edge_last[axis] = -1
             edge_before_last[axis] = -2
-            destination[tuple(edge_last)] = np.float32(
+            destination[tuple(edge_last)] = (
                 field[tuple(edge_last)] - field[tuple(edge_before_last)]
             )
     return gradient
@@ -147,7 +146,7 @@ def _warp_jacobians_from_gradient(
     dimensions: np.ndarray,
     singular_tolerance: float,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
-    """用已计算的 float64 梯度保留原 Jacobian 算术和有效性判断。"""
+    """Compute the Jacobian matrix and validity flags from precomputed float64 gradients."""
 
     gradient *= (directions / dimensions).reshape((1, 1, 1, 1, 3))
     backward = gradient
@@ -241,6 +240,473 @@ def _fsl_pull_coordinates(
 _PPD_BATCH_VOXELS = 262144
 
 
+@njit(cache=True, inline="always", fastmath=False)
+def _det3(
+    m00: float, m01: float, m02: float,
+    m10: float, m11: float, m12: float,
+    m20: float, m21: float, m22: float,
+) -> float:
+    return (
+        m00 * (m11 * m22 - m12 * m21)
+        - m01 * (m10 * m22 - m12 * m20)
+        + m02 * (m10 * m21 - m11 * m20)
+    )
+
+
+@njit(cache=True, inline="always", fastmath=False)
+def _inv3_scalars(
+    m00: float, m01: float, m02: float,
+    m10: float, m11: float, m12: float,
+    m20: float, m21: float, m22: float,
+    det: float,
+) -> tuple[float, float, float, float, float, float, float, float, float]:
+    inv_d = 1.0 / det
+    return (
+        (m11 * m22 - m12 * m21) * inv_d,
+        (m02 * m21 - m01 * m22) * inv_d,
+        (m01 * m12 - m02 * m11) * inv_d,
+        (m12 * m20 - m10 * m22) * inv_d,
+        (m00 * m22 - m02 * m20) * inv_d,
+        (m02 * m10 - m00 * m12) * inv_d,
+        (m10 * m21 - m11 * m20) * inv_d,
+        (m01 * m20 - m00 * m21) * inv_d,
+        (m00 * m11 - m01 * m10) * inv_d,
+    )
+
+
+@njit(cache=True, nogil=True, parallel=True, fastmath=False)
+def _fused_ppd_slab_kernel(
+    start: int,
+    stop: int,
+    values: np.ndarray,
+    source_valid: np.ndarray,
+    target_valid: np.ndarray,
+    warp: np.ndarray,
+    target_sampling: np.ndarray,
+    source_sampling: np.ndarray,
+    source_inverse: np.ndarray,
+    directions: np.ndarray,
+    dimensions: np.ndarray,
+    singular_tolerance: float,
+    repeated_eigenvalue_tolerance: float,
+    low_fa_threshold: float,
+    literal_mode: bool,
+    store_matrices: bool,
+) -> tuple[
+    np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray,
+    np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, int,
+]:
+    """Single-pass trilinear sampling, FD Jacobian, Jacobi eigh, and PPD rotation."""
+
+    slab_nx = stop - start
+    ny = warp.shape[1]
+    nz = warp.shape[2]
+    nx_full = warp.shape[0]
+    snx, sny, snz = values.shape[0], values.shape[1], values.shape[2]
+
+    tensor_out = np.zeros((slab_nx, ny, nz, 6), dtype=np.float32)
+    valid_out = np.zeros((slab_nx, ny, nz), dtype=np.bool_)
+    determinant = np.empty((slab_nx, ny, nz), dtype=np.float64)
+    fold = np.zeros((slab_nx, ny, nz), dtype=np.bool_)
+    near_singular = np.zeros((slab_nx, ny, nz), dtype=np.bool_)
+    low_fa = np.zeros((slab_nx, ny, nz), dtype=np.bool_)
+    repeated = np.zeros((slab_nx, ny, nz), dtype=np.bool_)
+    invalid_tensor = np.zeros((slab_nx, ny, nz), dtype=np.bool_)
+    mat_shape = (slab_nx, ny, nz, 3, 3) if store_matrices else (1, 1, 1, 3, 3)
+    backward_out = np.empty(mat_shape, dtype=np.float64)
+    forward_out = np.full(mat_shape, np.nan, dtype=np.float64)
+
+    ts00, ts01, ts02, ts03 = target_sampling[0, 0], target_sampling[0, 1], target_sampling[0, 2], target_sampling[0, 3]
+    ts10, ts11, ts12, ts13 = target_sampling[1, 0], target_sampling[1, 1], target_sampling[1, 2], target_sampling[1, 3]
+    ts20, ts21, ts22, ts23 = target_sampling[2, 0], target_sampling[2, 1], target_sampling[2, 2], target_sampling[2, 3]
+    so0, so1, so2 = source_sampling[0, 3], source_sampling[1, 3], source_sampling[2, 3]
+    si00, si01, si02 = source_inverse[0, 0], source_inverse[0, 1], source_inverse[0, 2]
+    si10, si11, si12 = source_inverse[1, 0], source_inverse[1, 1], source_inverse[1, 2]
+    si20, si21, si22 = source_inverse[2, 0], source_inverse[2, 1], source_inverse[2, 2]
+    sc0 = directions[0] / dimensions[0]
+    sc1 = directions[1] / dimensions[1]
+    sc2 = directions[2] / dimensions[2]
+    dir0, dir1, dir2 = directions[0], directions[1], directions[2]
+
+    unsafe_count = 0
+    for lx in prange(slab_nx):
+        gx = start + lx
+        xm = gx - 1 if gx > 0 else 0
+        xp = gx + 1 if gx + 1 < nx_full else nx_full - 1
+        inv_dx = 0.5 if (0 < gx < nx_full - 1) else 1.0
+        for gy in range(ny):
+            ym = gy - 1 if gy > 0 else 0
+            yp = gy + 1 if gy + 1 < ny else ny - 1
+            inv_dy = 0.5 if (0 < gy < ny - 1) else 1.0
+            for gz in range(nz):
+                zm = gz - 1 if gz > 0 else 0
+                zp = gz + 1 if gz + 1 < nz else nz - 1
+                inv_dz = 0.5 if (0 < gz < nz - 1) else 1.0
+
+                w0 = float(warp[gx, gy, gz, 0])
+                w1 = float(warp[gx, gy, gz, 1])
+                w2 = float(warp[gx, gy, gz, 2])
+                mx = ts00 * gx + ts01 * gy + ts02 * gz + ts03 + w0 - so0
+                my = ts10 * gx + ts11 * gy + ts12 * gz + ts13 + w1 - so1
+                mz = ts20 * gx + ts21 * gy + ts22 * gz + ts23 + w2 - so2
+                cx = si00 * mx + si01 * my + si02 * mz
+                cy = si10 * mx + si11 * my + si12 * mz
+                cz = si20 * mx + si21 * my + si22 * mz
+
+                rx = int(np.floor(cx + 0.5)) if cx >= 0.0 else int(np.ceil(cx - 0.5))
+                ry = int(np.floor(cy + 0.5)) if cy >= 0.0 else int(np.ceil(cy - 0.5))
+                rz = int(np.floor(cz + 0.5)) if cz >= 0.0 else int(np.ceil(cz - 0.5))
+                is_active = False
+                if (
+                    target_valid[gx, gy, gz]
+                    and 0 <= rx < snx
+                    and 0 <= ry < sny
+                    and 0 <= rz < snz
+                ):
+                    is_active = source_valid[rx, ry, rz]
+
+                # Trilinear interpolation matching SciPy grid-constant (0*NaN/Inf -> NaN).
+                s0 = 0.0
+                s1 = 0.0
+                s2 = 0.0
+                s3 = 0.0
+                s4 = 0.0
+                s5 = 0.0
+                if -1.0 < cx < snx and -1.0 < cy < sny and -1.0 < cz < snz:
+                    ix0 = int(np.floor(cx))
+                    iy0 = int(np.floor(cy))
+                    iz0 = int(np.floor(cz))
+                    fx = cx - float(ix0)
+                    fy = cy - float(iy0)
+                    fz = cz - float(iz0)
+                    wx0 = 1.0 - fx
+                    wy0 = 1.0 - fy
+                    wz0 = 1.0 - fz
+                    ix1 = ix0 + 1
+                    iy1 = iy0 + 1
+                    iz1 = iz0 + 1
+                    x0_in = 0 <= ix0 < snx
+                    x1_in = 0 <= ix1 < snx
+                    y0_in = 0 <= iy0 < sny
+                    y1_in = 0 <= iy1 < sny
+                    z0_in = 0 <= iz0 < snz
+                    z1_in = 0 <= iz1 < snz
+                    c000_in = x0_in and y0_in and z0_in
+                    c001_in = x0_in and y0_in and z1_in
+                    c010_in = x0_in and y1_in and z0_in
+                    c011_in = x0_in and y1_in and z1_in
+                    c100_in = x1_in and y0_in and z0_in
+                    c101_in = x1_in and y0_in and z1_in
+                    c110_in = x1_in and y1_in and z0_in
+                    c111_in = x1_in and y1_in and z1_in
+                    w000 = wx0 * wy0 * wz0
+                    w001 = wx0 * wy0 * fz
+                    w010 = wx0 * fy * wz0
+                    w011 = wx0 * fy * fz
+                    w100 = fx * wy0 * wz0
+                    w101 = fx * wy0 * fz
+                    w110 = fx * fy * wz0
+                    w111 = fx * fy * fz
+                    if c000_in:
+                        s0 += float(values[ix0, iy0, iz0, 0]) * w000
+                        s1 += float(values[ix0, iy0, iz0, 1]) * w000
+                        s2 += float(values[ix0, iy0, iz0, 2]) * w000
+                        s3 += float(values[ix0, iy0, iz0, 3]) * w000
+                        s4 += float(values[ix0, iy0, iz0, 4]) * w000
+                        s5 += float(values[ix0, iy0, iz0, 5]) * w000
+                    if c001_in:
+                        s0 += float(values[ix0, iy0, iz1, 0]) * w001
+                        s1 += float(values[ix0, iy0, iz1, 1]) * w001
+                        s2 += float(values[ix0, iy0, iz1, 2]) * w001
+                        s3 += float(values[ix0, iy0, iz1, 3]) * w001
+                        s4 += float(values[ix0, iy0, iz1, 4]) * w001
+                        s5 += float(values[ix0, iy0, iz1, 5]) * w001
+                    if c010_in:
+                        s0 += float(values[ix0, iy1, iz0, 0]) * w010
+                        s1 += float(values[ix0, iy1, iz0, 1]) * w010
+                        s2 += float(values[ix0, iy1, iz0, 2]) * w010
+                        s3 += float(values[ix0, iy1, iz0, 3]) * w010
+                        s4 += float(values[ix0, iy1, iz0, 4]) * w010
+                        s5 += float(values[ix0, iy1, iz0, 5]) * w010
+                    if c011_in:
+                        s0 += float(values[ix0, iy1, iz1, 0]) * w011
+                        s1 += float(values[ix0, iy1, iz1, 1]) * w011
+                        s2 += float(values[ix0, iy1, iz1, 2]) * w011
+                        s3 += float(values[ix0, iy1, iz1, 3]) * w011
+                        s4 += float(values[ix0, iy1, iz1, 4]) * w011
+                        s5 += float(values[ix0, iy1, iz1, 5]) * w011
+                    if c100_in:
+                        s0 += float(values[ix1, iy0, iz0, 0]) * w100
+                        s1 += float(values[ix1, iy0, iz0, 1]) * w100
+                        s2 += float(values[ix1, iy0, iz0, 2]) * w100
+                        s3 += float(values[ix1, iy0, iz0, 3]) * w100
+                        s4 += float(values[ix1, iy0, iz0, 4]) * w100
+                        s5 += float(values[ix1, iy0, iz0, 5]) * w100
+                    if c101_in:
+                        s0 += float(values[ix1, iy0, iz1, 0]) * w101
+                        s1 += float(values[ix1, iy0, iz1, 1]) * w101
+                        s2 += float(values[ix1, iy0, iz1, 2]) * w101
+                        s3 += float(values[ix1, iy0, iz1, 3]) * w101
+                        s4 += float(values[ix1, iy0, iz1, 4]) * w101
+                        s5 += float(values[ix1, iy0, iz1, 5]) * w101
+                    if c110_in:
+                        s0 += float(values[ix1, iy1, iz0, 0]) * w110
+                        s1 += float(values[ix1, iy1, iz0, 1]) * w110
+                        s2 += float(values[ix1, iy1, iz0, 2]) * w110
+                        s3 += float(values[ix1, iy1, iz0, 3]) * w110
+                        s4 += float(values[ix1, iy1, iz0, 4]) * w110
+                        s5 += float(values[ix1, iy1, iz0, 5]) * w110
+                    if c111_in:
+                        s0 += float(values[ix1, iy1, iz1, 0]) * w111
+                        s1 += float(values[ix1, iy1, iz1, 1]) * w111
+                        s2 += float(values[ix1, iy1, iz1, 2]) * w111
+                        s3 += float(values[ix1, iy1, iz1, 3]) * w111
+                        s4 += float(values[ix1, iy1, iz1, 4]) * w111
+                        s5 += float(values[ix1, iy1, iz1, 5]) * w111
+
+                # Finite-difference displacement gradient in float64.
+                g00 = (np.float64(warp[xp, gy, gz, 0]) - np.float64(warp[xm, gy, gz, 0])) * inv_dx
+                g01 = (np.float64(warp[gx, yp, gz, 0]) - np.float64(warp[gx, ym, gz, 0])) * inv_dy
+                g02 = (np.float64(warp[gx, gy, zp, 0]) - np.float64(warp[gx, gy, zm, 0])) * inv_dz
+                g10 = (np.float64(warp[xp, gy, gz, 1]) - np.float64(warp[xm, gy, gz, 1])) * inv_dx
+                g11 = (np.float64(warp[gx, yp, gz, 1]) - np.float64(warp[gx, ym, gz, 1])) * inv_dy
+                g12 = (np.float64(warp[gx, gy, zp, 1]) - np.float64(warp[gx, gy, zm, 1])) * inv_dz
+                g20 = (np.float64(warp[xp, gy, gz, 2]) - np.float64(warp[xm, gy, gz, 2])) * inv_dx
+                g21 = (np.float64(warp[gx, yp, gz, 2]) - np.float64(warp[gx, ym, gz, 2])) * inv_dy
+                g22 = (np.float64(warp[gx, gy, zp, 2]) - np.float64(warp[gx, gy, zm, 2])) * inv_dz
+
+                b00 = 1.0 + g00 * sc0
+                b01 = g01 * sc1
+                b02 = g02 * sc2
+                b10 = g10 * sc0
+                b11 = 1.0 + g11 * sc1
+                b12 = g12 * sc2
+                b20 = g20 * sc0
+                b21 = g21 * sc1
+                b22 = 1.0 + g22 * sc2
+                det = _det3(b00, b01, b02, b10, b11, b12, b20, b21, b22)
+                determinant[lx, gy, gz] = det
+                is_fold = det <= 0.0
+                is_near = abs(det) <= singular_tolerance
+                fold[lx, gy, gz] = is_fold
+                near_singular[lx, gy, gz] = is_near
+
+                if literal_mode:
+                    p00 = 1.0 + g00 * dir0
+                    p01 = g01 * dir1
+                    p02 = g02 * dir2
+                    p10 = g10 * dir0
+                    p11 = 1.0 + g11 * dir1
+                    p12 = g12 * dir2
+                    p20 = g20 * dir0
+                    p21 = g21 * dir1
+                    p22 = 1.0 + g22 * dir2
+                    pdet = _det3(p00, p01, p02, p10, p11, p12, p20, p21, p22)
+                    is_pfold = pdet <= 0.0
+                    is_pnear = abs(pdet) <= singular_tolerance
+                else:
+                    p00, p01, p02 = b00, b01, b02
+                    p10, p11, p12 = b10, b11, b12
+                    p20, p21, p22 = b20, b21, b22
+                    pdet = det
+                    is_pfold = is_fold
+                    is_pnear = is_near
+
+                if store_matrices:
+                    backward_out[lx, gy, gz, 0, 0] = p00
+                    backward_out[lx, gy, gz, 0, 1] = p01
+                    backward_out[lx, gy, gz, 0, 2] = p02
+                    backward_out[lx, gy, gz, 1, 0] = p10
+                    backward_out[lx, gy, gz, 1, 1] = p11
+                    backward_out[lx, gy, gz, 1, 2] = p12
+                    backward_out[lx, gy, gz, 2, 0] = p20
+                    backward_out[lx, gy, gz, 2, 1] = p21
+                    backward_out[lx, gy, gz, 2, 2] = p22
+                    if not is_pnear and np.isfinite(pdet):
+                        f00, f01, f02, f10, f11, f12, f20, f21, f22 = _inv3_scalars(
+                            p00, p01, p02, p10, p11, p12, p20, p21, p22, pdet
+                        )
+                        forward_out[lx, gy, gz, 0, 0] = f00
+                        forward_out[lx, gy, gz, 0, 1] = f01
+                        forward_out[lx, gy, gz, 0, 2] = f02
+                        forward_out[lx, gy, gz, 1, 0] = f10
+                        forward_out[lx, gy, gz, 1, 1] = f11
+                        forward_out[lx, gy, gz, 1, 2] = f12
+                        forward_out[lx, gy, gz, 2, 0] = f20
+                        forward_out[lx, gy, gz, 2, 1] = f21
+                        forward_out[lx, gy, gz, 2, 2] = f22
+
+                is_finite = (
+                    np.isfinite(s0)
+                    and np.isfinite(s1)
+                    and np.isfinite(s2)
+                    and np.isfinite(s3)
+                    and np.isfinite(s4)
+                    and np.isfinite(s5)
+                )
+                if not is_finite:
+                    invalid_tensor[lx, gy, gz] = True
+                    if is_active:
+                        unsafe_count += 1
+                    continue
+
+                is_zero = (
+                    s0 == 0.0
+                    and s1 == 0.0
+                    and s2 == 0.0
+                    and s3 == 0.0
+                    and s4 == 0.0
+                    and s5 == 0.0
+                )
+                bad_jac = (
+                    is_fold
+                    or is_near
+                    or is_pfold
+                    or is_pnear
+                    or not math.isfinite(det)
+                    or not math.isfinite(pdet)
+                )
+                if is_zero:
+                    repeated[lx, gy, gz] = True
+                    low_fa[lx, gy, gz] = 0.0 < low_fa_threshold
+                    if is_active:
+                        if bad_jac:
+                            unsafe_count += 1
+                        else:
+                            valid_out[lx, gy, gz] = True
+                    continue
+
+                l0, l1, l2, v00, v10, v20, v01, v11, v21, v02, v12, v22 = (
+                    _eigh3_jacobi_f64(s0, s1, s2, s3, s4, s5)
+                )
+                eig_scale = abs(l0)
+                if abs(l1) > eig_scale:
+                    eig_scale = abs(l1)
+                if abs(l2) > eig_scale:
+                    eig_scale = abs(l2)
+                if eig_scale < 1.0:
+                    eig_scale = 1.0
+                gap1 = abs(l2 - l1)
+                gap0 = abs(l1 - l0)
+                min_gap = gap1 if gap1 < gap0 else gap0
+                repeated[lx, gy, gz] = (
+                    min_gap <= repeated_eigenvalue_tolerance * eig_scale
+                )
+                mean_l = (l0 + l1 + l2) / 3.0
+                dl0 = l0 - mean_l
+                dl1 = l1 - mean_l
+                dl2 = l2 - mean_l
+                fa_num = dl0 * dl0 + dl1 * dl1 + dl2 * dl2
+                fa_den = l0 * l0 + l1 * l1 + l2 * l2
+                fa = math.sqrt(1.5 * fa_num / fa_den) if fa_den > 0.0 else 0.0
+                low_fa[lx, gy, gz] = fa < low_fa_threshold
+
+                if not is_active:
+                    continue
+                if bad_jac:
+                    unsafe_count += 1
+                    continue
+
+                if not store_matrices:
+                    if is_pnear or not np.isfinite(pdet):
+                        unsafe_count += 1
+                        continue
+                    f00, f01, f02, f10, f11, f12, f20, f21, f22 = _inv3_scalars(
+                        p00, p01, p02, p10, p11, p12, p20, p21, p22, pdet
+                    )
+                else:
+                    f00 = forward_out[lx, gy, gz, 0, 0]
+                    f01 = forward_out[lx, gy, gz, 0, 1]
+                    f02 = forward_out[lx, gy, gz, 0, 2]
+                    f10 = forward_out[lx, gy, gz, 1, 0]
+                    f11 = forward_out[lx, gy, gz, 1, 1]
+                    f12 = forward_out[lx, gy, gz, 1, 2]
+                    f20 = forward_out[lx, gy, gz, 2, 0]
+                    f21 = forward_out[lx, gy, gz, 2, 1]
+                    f22 = forward_out[lx, gy, gz, 2, 2]
+
+                # Leading eigenvector first = v2, second = v1.
+                e10, e11, e12 = v02, v12, v22
+                e20, e21, e22 = v01, v11, v21
+                m10 = f00 * e10 + f01 * e11 + f02 * e12
+                m11 = f10 * e10 + f11 * e11 + f12 * e12
+                m12 = f20 * e10 + f21 * e11 + f22 * e12
+                m20 = f00 * e20 + f01 * e21 + f02 * e22
+                m21 = f10 * e20 + f11 * e21 + f12 * e22
+                m22 = f20 * e20 + f21 * e21 + f22 * e22
+                n1 = math.sqrt(m10 * m10 + m11 * m11 + m12 * m12)
+                n2 = math.sqrt(m20 * m20 + m21 * m21 + m22 * m22)
+                if (
+                    not np.isfinite(n1)
+                    or not np.isfinite(n2)
+                    or n1 <= singular_tolerance
+                    or n2 <= singular_tolerance
+                ):
+                    unsafe_count += 1
+                    continue
+                t10, t11, t12 = m10 / n1, m11 / n1, m12 / n1
+                t20, t21, t22 = m20 / n2, m21 / n2, m22 / n2
+                dot12 = t10 * t20 + t11 * t21 + t12 * t22
+                p20_v = t20 - dot12 * t10
+                p21_v = t21 - dot12 * t11
+                p22_v = t22 - dot12 * t12
+                np_norm = math.sqrt(p20_v * p20_v + p21_v * p21_v + p22_v * p22_v)
+                if not np.isfinite(np_norm) or np_norm <= singular_tolerance:
+                    unsafe_count += 1
+                    continue
+                t20, t21, t22 = p20_v / np_norm, p21_v / np_norm, p22_v / np_norm
+                # Cross products form right-handed source and target frames.
+                e30 = e11 * e22 - e12 * e21
+                e31 = e12 * e20 - e10 * e22
+                e32 = e10 * e21 - e11 * e20
+                t30 = t11 * t22 - t12 * t21
+                t31 = t12 * t20 - t10 * t22
+                t32 = t10 * t21 - t11 * t20
+
+                r00 = t10 * e10 + t20 * e20 + t30 * e30
+                r01 = t10 * e11 + t20 * e21 + t30 * e31
+                r02 = t10 * e12 + t20 * e22 + t30 * e32
+                r10 = t11 * e10 + t21 * e20 + t31 * e30
+                r11 = t11 * e11 + t21 * e21 + t31 * e31
+                r12 = t11 * e12 + t21 * e22 + t31 * e32
+                r20 = t12 * e10 + t22 * e20 + t32 * e30
+                r21 = t12 * e11 + t22 * e21 + t32 * e31
+                r22 = t12 * e12 + t22 * e22 + t32 * e32
+
+                # Symmetric product M = R D, then upper triangle of M R^T.
+                u00 = r00 * s0 + r01 * s1 + r02 * s2
+                u01 = r00 * s1 + r01 * s3 + r02 * s4
+                u02 = r00 * s2 + r01 * s4 + r02 * s5
+                u10 = r10 * s0 + r11 * s1 + r12 * s2
+                u11 = r10 * s1 + r11 * s3 + r12 * s4
+                u12 = r10 * s2 + r11 * s4 + r12 * s5
+                u20 = r20 * s0 + r21 * s1 + r22 * s2
+                u21 = r20 * s1 + r21 * s3 + r22 * s4
+                u22 = r20 * s2 + r21 * s4 + r22 * s5
+
+                tensor_out[lx, gy, gz, 0] = np.float32(u00 * r00 + u01 * r01 + u02 * r02)
+                tensor_out[lx, gy, gz, 1] = np.float32(u00 * r10 + u01 * r11 + u02 * r12)
+                tensor_out[lx, gy, gz, 2] = np.float32(u00 * r20 + u01 * r21 + u02 * r22)
+                tensor_out[lx, gy, gz, 3] = np.float32(u10 * r10 + u11 * r11 + u12 * r12)
+                tensor_out[lx, gy, gz, 4] = np.float32(u10 * r20 + u11 * r21 + u12 * r22)
+                tensor_out[lx, gy, gz, 5] = np.float32(u20 * r20 + u21 * r21 + u22 * r22)
+                valid_out[lx, gy, gz] = True
+
+    return (
+        tensor_out,
+        valid_out,
+        backward_out,
+        forward_out,
+        determinant,
+        fold,
+        near_singular,
+        low_fa,
+        repeated,
+        invalid_tensor,
+        unsafe_count,
+    )
+
+
 def _resample_tensor_ppd_slab(
     start: int,
     stop: int,
@@ -258,129 +724,51 @@ def _resample_tensor_ppd_slab(
     low_fa_threshold: float,
     compatibility_mode: str,
     jacobian_mode: str,
+    *,
+    return_jacobian_matrices: bool = True,
 ) -> NonlinearTensorResult:
-    """计算一个连续 x 分块；相邻体素 halo 保持整网格的差分边界。"""
+    """Compute one x-slab via fused sampling, Jacobian, Jacobi eigh, and PPD."""
 
-    slab_shape = (stop - start,) + warp.shape[1:3]
-    grid = np.indices(slab_shape, dtype=np.float64).reshape(3, -1)
-    grid[0] += start
-    target_mm = target_sampling[:3, :3] @ grid + target_sampling[:3, 3, None]
-    source_mm = target_mm + warp[start:stop].reshape(-1, 3).T
-    coordinates = source_sampling_inverse @ (
-        source_mm - source_sampling[:3, 3, None]
+    (
+        tensor_out,
+        valid,
+        backward_full,
+        forward_full,
+        determinant,
+        fold,
+        near_singular,
+        low_fa,
+        repeated,
+        invalid_tensor,
+        unsafe_count,
+    ) = _fused_ppd_slab_kernel(
+        start,
+        stop,
+        values,
+        source_valid,
+        target_valid,
+        warp,
+        target_sampling,
+        source_sampling,
+        source_sampling_inverse,
+        voxel_axis_directions,
+        voxel_sizes,
+        singular_tolerance,
+        repeated_eigenvalue_tolerance,
+        low_fa_threshold,
+        jacobian_mode == "simnibs46-literal",
+        return_jacobian_matrices,
     )
-    rounded = np.where(
-        coordinates >= 0.0,
-        np.floor(coordinates + 0.5),
-        np.ceil(coordinates - 0.5),
-    ).astype(np.int64)
-    rounded_in_bounds = np.all(rounded >= 0, axis=0) & np.all(
-        rounded < np.asarray(values.shape[:3])[:, None], axis=0
-    )
-    sampled_source_mask = np.zeros(coordinates.shape[1], dtype=bool)
-    sampled_source_mask[rounded_in_bounds] = source_valid[
-        tuple(rounded[:, rounded_in_bounds])
-    ]
-    sampled = np.empty(slab_shape + (6,), dtype=np.float32)
-    for component in range(6):
-        sampled[..., component] = map_coordinates(
-            values[..., component],
-            coordinates,
-            order=1,
-            mode="grid-constant",
-            cval=0.0,
-            prefilter=False,
-        ).reshape(slab_shape)
-
-    halo_start = max(0, start - 1)
-    halo_stop = min(warp.shape[0], stop + 1)
-    gradient = fsl_displacement_gradient(warp[halo_start:halo_stop])[
-        start - halo_start : stop - halo_start
-    ].astype(np.float64)
-    backward, forward, determinant, fold, near_singular = (
-        _warp_jacobians_from_gradient(
-            gradient.copy() if jacobian_mode == "simnibs46-literal" else gradient,
-            voxel_axis_directions,
-            voxel_sizes,
-            singular_tolerance,
-        )
-    )
-    ppd_fold, ppd_near_singular = fold, near_singular
-    if jacobian_mode == "simnibs46-literal":
-        backward, forward, _, ppd_fold, ppd_near_singular = (
-            _warp_jacobians_from_gradient(
-                gradient,
-                voxel_axis_directions,
-                np.ones(3, dtype=np.float64),
-                singular_tolerance,
-            )
-        )
-    matrices = _tensor6_to_matrix(sampled.astype(np.float64))
-    finite_tensor = np.all(np.isfinite(matrices), axis=(-2, -1))
-    eigenvalues = np.full(slab_shape + (3,), np.nan, dtype=np.float64)
-    eigenvectors = np.full(slab_shape + (3, 3), np.nan, dtype=np.float64)
-    # 零矩阵的 NumPy 特征分解恒为零特征值与单位基；NaN/Inf 不进入此分支。
-    zero_tensor = finite_tensor & np.all(sampled == 0.0, axis=-1)
-    eigenvalues[zero_tensor] = 0.0
-    eigenvectors[zero_tensor] = np.eye(3, dtype=np.float64)
-    decompose = finite_tensor & ~zero_tensor
-    eigenvalues[decompose], eigenvectors[decompose] = np.linalg.eigh(
-        matrices[decompose]
-    )
-    scale = np.maximum(np.max(np.abs(eigenvalues), axis=-1), 1.0)
-    repeated = (
-        np.minimum(
-            np.abs(eigenvalues[..., 2] - eigenvalues[..., 1]),
-            np.abs(eigenvalues[..., 1] - eigenvalues[..., 0]),
-        )
-        <= repeated_eigenvalue_tolerance * scale
-    )
-    low_fa = _axial_fa(eigenvalues) < low_fa_threshold
-    active_support = target_valid[start:stop] & sampled_source_mask.reshape(slab_shape)
-    # 旋转只影响有效支持内的输出；完整网格的张量与 Jacobian QA 仍独立计算。
-    rotation = np.full(slab_shape + (3, 3), np.nan, dtype=np.float64)
-    ppd_stable = np.zeros(slab_shape, dtype=bool)
-    rotation[active_support], ppd_stable[active_support] = _ppd_rotation(
-        forward[active_support],
-        eigenvectors[active_support],
-        singular_tolerance=singular_tolerance,
-    )
-    unsafe = active_support & (
-        ~finite_tensor
-        | fold
-        | near_singular
-        | ppd_fold
-        | ppd_near_singular
-        | ~ppd_stable
-    )
-    if compatibility_mode == "strict-fsl" and np.any(unsafe):
+    if compatibility_mode == "strict-fsl" and unsafe_count > 0:
         raise ValueError(
             "strict-fsl nonlinear PPD encountered an invalid tensor or Jacobian; "
             "use robust mode only when explicit zero-filling is intended"
         )
-    valid = (
-        active_support
-        & finite_tensor
-        & ~fold
-        & ~near_singular
-        & ~ppd_fold
-        & ~ppd_near_singular
-        & ppd_stable
-    )
-    rotated = np.zeros_like(matrices)
-    rotated[valid] = np.einsum(
-        "...ij,...jk,...lk->...il",
-        rotation[valid],
-        matrices[valid],
-        rotation[valid],
-        optimize=True,
-    )
-    invalid_tensor = ~finite_tensor | ~np.all(np.isfinite(eigenvalues), axis=-1)
     return NonlinearTensorResult(
-        tensor=_matrix_to_tensor6(rotated).astype(np.float32),
+        tensor=tensor_out,
         valid_mask=valid,
-        backward_jacobian=backward,
-        forward_jacobian=forward,
+        backward_jacobian=backward_full if return_jacobian_matrices else None,
+        forward_jacobian=forward_full if return_jacobian_matrices else None,
         backward_jacobian_determinant=determinant,
         fold_mask=fold,
         near_singular_mask=near_singular,
@@ -408,17 +796,20 @@ def resample_tensor_ppd_fsl(
     reference_voxel_sizes: tuple[float, float, float] | None = None,
     workers: int = 1,
     ppd_device: str = "cpu",
+    return_jacobian_matrices: bool = True,
 ) -> NonlinearTensorResult:
-    """用相对毫米 backward 位移重采样 FSL 张量并执行 PPD。
+    """Resample a 6-component tensor and apply PPD reorientation.
 
-    physical 按 target scaled-mm 求导，旋转和 fold QA 共用物理 Jacobian。
-    simnibs46-literal 保留旧版 vecreg 按体素索引求导的分量重定向。
-    分块仅限制临时空间；每个体素的精度、阈值和全网格 QA 保持一致。
+    When ``return_jacobian_matrices=False``, the full 5D backward and forward
+    Jacobian arrays are omitted (set to ``None``) to save multi-GiB RAM and
+    GPU D2H bandwidth.
     """
 
     values = np.asarray(tensor, dtype=np.float32)
     target_shape = tuple(int(value) for value in reference_shape)
-    warp = np.asarray(displacement, dtype=np.float32)
+    warp = np.asarray(displacement)
+    if warp.dtype not in (np.float32, np.float64):
+        warp = warp.astype(np.float64)
     if values.ndim != 4 or values.shape[-1] != 6:
         raise ValueError("tensor must have shape (x, y, z, 6)")
     if len(target_shape) != 3 or any(size <= 0 for size in target_shape):
@@ -475,8 +866,16 @@ def resample_tensor_ppd_fsl(
     result = NonlinearTensorResult(
         tensor=np.empty(target_shape + (6,), dtype=np.float32),
         valid_mask=np.empty(target_shape, dtype=bool),
-        backward_jacobian=np.empty(target_shape + (3, 3), dtype=np.float64),
-        forward_jacobian=np.empty(target_shape + (3, 3), dtype=np.float64),
+        backward_jacobian=(
+            np.empty(target_shape + (3, 3), dtype=np.float64)
+            if return_jacobian_matrices
+            else None
+        ),
+        forward_jacobian=(
+            np.empty(target_shape + (3, 3), dtype=np.float64)
+            if return_jacobian_matrices
+            else None
+        ),
         backward_jacobian_determinant=np.empty(target_shape, dtype=np.float64),
         fold_mask=np.empty(target_shape, dtype=bool),
         near_singular_mask=np.empty(target_shape, dtype=bool),
@@ -508,14 +907,16 @@ def resample_tensor_ppd_fsl(
             low_fa_threshold,
             compatibility_mode,
             jacobian_mode,
+            return_jacobian_matrices=return_jacobian_matrices,
         )
 
     def store_slab(start: int, stop: int, slab: NonlinearTensorResult) -> None:
         for name in NonlinearTensorResult.__dataclass_fields__:
-            getattr(result, name)[start:stop] = getattr(slab, name)
+            destination = getattr(result, name)
+            if destination is not None:
+                destination[start:stop] = getattr(slab, name)
 
     if ppd_device == "cuda":
-        # CUDA 仅在显式请求时导入，单线程提交完整分块，源张量跨分块驻留。
         try:
             from .backends.cuda.ppd import CudaPpdWorkspace
         except ImportError as error:
@@ -533,34 +934,14 @@ def resample_tensor_ppd_fsl(
                 singular_tolerance=singular_tolerance,
                 repeated_eigenvalue_tolerance=repeated_eigenvalue_tolerance,
                 low_fa_threshold=low_fa_threshold,
+                return_jacobian_matrices=return_jacobian_matrices,
             )
             store_slab(start, stop, slab)
         return result
 
-    if workers == 1:
+    with numba_threads(workers):
         for start, stop in slabs:
             store_slab(start, stop, compute_slab(start, stop))
-    else:
-        # 只保留 workers 个在途结果，避免完成顺序导致临时数组堆积。
-        with ThreadPoolExecutor(max_workers=workers) as executor:
-            pending = {}
-            for start, stop in slabs:
-                pending[executor.submit(compute_slab, start, stop)] = (start, stop)
-                if len(pending) == workers:
-                    break
-            while pending:
-                completed, _ = wait(pending, return_when=FIRST_COMPLETED)
-                while completed:
-                    future = completed.pop()
-                    start, stop = pending.pop(future)
-                    store_slab(start, stop, future.result())
-                    del future
-                    next_slab = next(slabs, None)
-                    if next_slab is not None:
-                        start, stop = next_slab
-                        pending[executor.submit(compute_slab, start, stop)] = (
-                            start, stop
-                        )
     return result
 
 
@@ -583,8 +964,10 @@ def register_tensor_nonlinear_nifti(
     compatibility_mode: str = "strict-fsl",
     jacobian_mode: str = "physical",
     ppd_device: str = "cpu",
+    _preexpanded_displacement: np.ndarray | None = None,
+    _preexpanded_jacobian: np.ndarray | None = None,
 ) -> dict[str, object]:
-    """应用 dense/coefficient FNIRT 位移并输出张量，默认使用物理 PPD。"""
+    """Apply dense or coefficient FNIRT displacement and write PPD tensor outputs."""
 
     if ppd_device not in ("cpu", "cuda"):
         raise ValueError("ppd_device must be cpu or cuda")
@@ -595,13 +978,21 @@ def register_tensor_nonlinear_nifti(
     started = time.perf_counter()
     tensor_image = nib.load(str(tensor_file))
     reference_image = nib.load(str(reference_file))
-    warp_image = nib.load(str(displacement_file))
     if tensor_image.shape[-1:] != (6,):
         raise ValueError("The input tensor must be a 4D six-component NIfTI")
     if len(reference_image.shape) != 3:
         raise ValueError("The reference image must be three-dimensional")
     tensor = np.asarray(tensor_image.dataobj, dtype=np.float32)
-    if warp_kind == "displacement":
+    if _preexpanded_displacement is not None:
+        displacement = np.asarray(_preexpanded_displacement, dtype=np.float32)
+        analytic_jacobian = _preexpanded_jacobian
+        jacobian_contract = (
+            "finite-difference complete displacement"
+            if analytic_jacobian is None or jacobian_mode == "physical"
+            else "FNIRT analytic nonlinear spline Jacobian"
+        )
+    elif warp_kind == "displacement":
+        warp_image = nib.load(str(displacement_file))
         if affine_matrix_file is not None:
             raise ValueError(
                 "affine_matrix_file is only valid for an FNIRT coefficient warp"
@@ -614,46 +1005,70 @@ def register_tensor_nonlinear_nifti(
         analytic_jacobian = None
         jacobian_contract = "finite-difference complete displacement"
     elif warp_kind == "coefficients":
+        warp_image = nib.load(str(displacement_file))
         if affine_matrix_file is None:
             raise ValueError(
                 "affine_matrix_file is required for an FNIRT coefficient warp"
             )
         from .fnirt import expand_fnirt_coefficients, _expand_fnirt_displacement
-        from numba import get_num_threads, set_num_threads
-        from dwi2cond_xp.core.runtime import set_available_numba_threads
+        from dwi2cond_xp.core.runtime import numba_threads
 
         _require_fnirt_header_geometry(reference_image)
         coefficients = np.asarray(warp_image.dataobj, dtype=np.float32)
+        header_intent = int(warp_image.header["intent_code"])
+        effective_knot_spacing = knot_spacing
+        if effective_knot_spacing is None and header_intent == 2007:
+            raw_ksp = np.asarray(warp_image.header["pixdim"][1:4], dtype=np.float64)
+            if np.all(np.isfinite(raw_ksp)) and np.all(raw_ksp >= 1.0):
+                rounded_ksp = tuple(int(round(value)) for value in raw_ksp)
+                if np.allclose(raw_ksp, rounded_ksp, rtol=0.0, atol=1e-4):
+                    effective_knot_spacing = rounded_ksp
+        if header_intent == 2007:
+            header_vxs = np.asarray(
+                [
+                    float(warp_image.header["intent_p1"]),
+                    float(warp_image.header["intent_p2"]),
+                    float(warp_image.header["intent_p3"]),
+                ],
+                dtype=np.float64,
+            )
+            reference_vxs = np.linalg.norm(reference_image.affine[:3, :3], axis=0)
+            if np.all(header_vxs > 0.0) and not np.allclose(
+                header_vxs, reference_vxs, rtol=1e-3, atol=1e-4
+            ):
+                raise ValueError(
+                    "FNIRT coefficient header voxel sizes do not match the reference image"
+                )
         try:
             affine_matrix = np.loadtxt(affine_matrix_file, dtype=np.float64)
         except (OSError, ValueError) as error:
             raise ValueError("The FNIRT affine matrix could not be read") from error
-        previous_workers = get_num_threads()
-        try:
-            set_available_numba_threads(workers)
-            expand = (
-                _expand_fnirt_displacement
-                if jacobian_mode == "physical" else expand_fnirt_coefficients
-            )
-            expansion = expand(
-                coefficients,
-                reference_image.shape,
-                reference_image.affine,
-                affine_matrix,
-                knot_spacing=knot_spacing,
-                warp_resolution_mm=warp_resolution_mm,
-                final_subsampling=final_subsampling,
-            )
-        finally:
-            set_num_threads(previous_workers)
-        displacement = (
-            expansion if jacobian_mode == "physical" else expansion.displacement
-        ).astype(np.float32)
-        analytic_jacobian = (
-            expansion.nonlinear_jacobian_determinant
-            if jacobian_mode == "simnibs46-literal" else None
-        )
-        # 展开后的全矩阵 Jacobian 和其它 float64 场不再参与 PPD，及时释放。
+        with numba_threads(workers):
+            if jacobian_mode == "physical":
+                expansion = _expand_fnirt_displacement(
+                    coefficients,
+                    reference_image.shape,
+                    reference_image.affine,
+                    affine_matrix,
+                    knot_spacing=effective_knot_spacing,
+                    warp_resolution_mm=warp_resolution_mm,
+                    final_subsampling=final_subsampling,
+                )
+                displacement = expansion.astype(np.float32)
+                analytic_jacobian = None
+            else:
+                expansion = expand_fnirt_coefficients(
+                    coefficients,
+                    reference_image.shape,
+                    reference_image.affine,
+                    affine_matrix,
+                    knot_spacing=effective_knot_spacing,
+                    warp_resolution_mm=warp_resolution_mm,
+                    final_subsampling=final_subsampling,
+                    return_jacobian_matrices=False,
+                )
+                displacement = expansion.displacement.astype(np.float32)
+                analytic_jacobian = expansion.nonlinear_jacobian_determinant
         del expansion
         jacobian_contract = "FNIRT analytic nonlinear spline Jacobian"
     else:
@@ -703,8 +1118,9 @@ def register_tensor_nonlinear_nifti(
         reference_voxel_sizes=reference_image.header.get_zooms()[:3],
         workers=workers,
         ppd_device=ppd_device,
+        return_jacobian_matrices=False,
     )
-    # PPD 已完成采样和差分；后续派生图、压缩不再需要源张量及完整位移。
+    # PPD sampling and finite differences finished; source tensor and full displacement are unneeded.
     del tensor, displacement
     output_jacobian = (
         result.backward_jacobian_determinant
@@ -717,7 +1133,7 @@ def register_tensor_nonlinear_nifti(
     output_tensor = result.tensor
     output_valid_mask = result.valid_mask
     if output_mask is not None:
-        # 本次 PPD 结果只在当前调用中使用；原位施加脑掩膜，省去完整张量副本。
+        # Mask the fresh PPD result in place to avoid allocating another full tensor copy.
         output_tensor[~output_mask] = 0.0
         output_valid_mask = result.valid_mask & output_mask
     derived = decompose_tensor6(
@@ -835,7 +1251,7 @@ def register_tensor_nonlinear_nifti(
 
 
 def _require_fnirt_header_geometry(image: nib.Nifti1Image) -> None:
-    """array-only FNIRT 入口尚未接入独立 pixdim 时明确拒绝尺度不一致。"""
+    """Reject mismatched pixdim/sform spacing in the array-only FNIRT entry point."""
 
     if not np.allclose(
         image.header.get_zooms()[:3],
@@ -864,7 +1280,7 @@ def register_tensor_fnirt_nifti(
     hessian_device: str = "cpu",
     ppd_device: str = "cpu",
 ) -> dict[str, object]:
-    """估计 FNIRT 位移并以所选 Jacobian 模式处理张量。"""
+    """Estimate FNIRT displacement and transform the tensor using the requested Jacobian mode."""
 
     if ppd_device not in ("cpu", "cuda"):
         raise ValueError("ppd_device must be cpu or cuda")
@@ -932,6 +1348,8 @@ def register_tensor_fnirt_nifti(
         workers=workers,
         progress=progress,
         hessian_device=hessian_device,
+        return_jacobian_matrices=False,
+        expand_bias_field=False,
     )
     estimated_at = time.perf_counter()
     if progress is not None:
@@ -1025,10 +1443,16 @@ def register_tensor_fnirt_nifti(
         for future in futures:
             future.result()
     written_at = time.perf_counter()
-    # 已写出的估计场不再需要驻留；保存报告小对象，释放后再展开量化系数。
+    # Reuse in-memory displacement instead of reloading gzip coefficients and re-expanding.
     levels = result.levels
     jacobian_ranges = result.jacobian_ranges
     displacement_knot_spacing = result.expansion.knot_spacing
+    preexpanded_displacement = result.expansion.displacement.astype(np.float32)
+    preexpanded_jacobian = (
+        result.expansion.nonlinear_jacobian_determinant
+        if jacobian_mode == "simnibs46-literal"
+        else None
+    )
     del result, full_level, registered_fa, futures, coefficient_image
     if progress is not None:
         progress(4, "finalize_tensor", 1, 3, None)
@@ -1047,6 +1471,8 @@ def register_tensor_fnirt_nifti(
         jacobian_mode=jacobian_mode,
         derivative_base="DTI_coregT1",
         ppd_device=ppd_device,
+        _preexpanded_displacement=preexpanded_displacement,
+        _preexpanded_jacobian=preexpanded_jacobian,
     )
     completed_at = time.perf_counter()
     if progress is not None:

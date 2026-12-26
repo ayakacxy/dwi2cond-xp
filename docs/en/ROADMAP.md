@@ -13,7 +13,7 @@
 - Verified runtime improvements that preserve numerical behavior.
 - Clear installation, input, and output documentation.
 
-CPU remains the default backend, with optional CUDA acceleration for FNIRT Hessian assembly and PPD (LM/PCG stays on CPU). See [Benchmarks](BENCHMARKS.md) for current timings and memory profiles.
+The default backend runs in pure Python + Numba on CPU across Linux, macOS, and Windows. Optional CUDA backends add block FNIRT Hessian assembly, GPU-resident diagonal PCG, and single-kernel fused PPD for NVIDIA GPUs. See [Benchmarks](BENCHMARKS.md) for current timings and memory profiles.
 
 ## Scope
 

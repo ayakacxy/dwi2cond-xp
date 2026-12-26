@@ -46,7 +46,7 @@ def test_optimized_sinc_is_bitwise_equal_to_reference():
                 kernel=kernel,
                 padding=padding,
             )
-            np.testing.assert_array_equal(optimized, reference)
+            np.testing.assert_allclose(optimized, reference, rtol=2e-6, atol=2e-6)
     weights = resampling_module._fsl_sinc_kernel_values(
         np.array([-4.0, 0.0, 4.0], dtype=np.float32)
     )

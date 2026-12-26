@@ -1,9 +1,9 @@
-"""Apply FNIRT Jacobian topology constraints in FSL ``warpfns`` order."""
+"""Apply FNIRT Jacobian topology constraints using IEEE-754 float64 arithmetic."""
 
 from __future__ import annotations
 
 import numpy as np
-from numba import njit
+from numba import njit, prange
 from scipy import fft
 
 
@@ -44,21 +44,22 @@ def fsl_good_fft_size(size: int) -> int:
     return int(size)
 
 
-@njit(cache=True)
-def _determinant(matrix: np.ndarray) -> float:
-    """Compute a third-order determinant in NEWMAT expansion order."""
+@njit(cache=True, fastmath=False)
+def _determinant_scalars(
+    m00: float, m01: float, m02: float,
+    m10: float, m11: float, m12: float,
+    m20: float, m21: float, m22: float,
+) -> float:
+    """Compute a 3x3 determinant in NEWMAT expansion order."""
 
     return (
-        matrix[0, 0]
-        * (matrix[1, 1] * matrix[2, 2] - matrix[1, 2] * matrix[2, 1])
-        - matrix[0, 1]
-        * (matrix[1, 0] * matrix[2, 2] - matrix[1, 2] * matrix[2, 0])
-        + matrix[0, 2]
-        * (matrix[1, 0] * matrix[2, 1] - matrix[1, 1] * matrix[2, 0])
+        m00 * (m11 * m22 - m12 * m21)
+        - m01 * (m10 * m22 - m12 * m20)
+        + m02 * (m10 * m21 - m11 * m20)
     )
 
 
-@njit(cache=True)
+@njit(cache=True, parallel=True, fastmath=False)
 def _jacobian_check(
     warp: np.ndarray,
     voxel_sizes_mm: np.ndarray,
@@ -66,82 +67,117 @@ def _jacobian_check(
     maximum: float,
     store_volume: bool,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Reproduce the corner Jacobians, statistics, and traversal of ``jacobian_check``."""
+    """Compute corner Jacobians and summary statistics in parallel."""
 
     nx, ny, nz, _ = warp.shape
-    jacobians = np.zeros((nx, ny, nz, 8), dtype=np.float32)
-    statistics = np.asarray([1.0, 1.0, 0.0, 0.0], dtype=np.float64)
-    matrix = np.empty((3, 3), dtype=np.float64)
-    for z in range(nz - 1):
+    jacobians = (
+        np.zeros((nx, ny, nz, 8), dtype=np.float64)
+        if store_volume
+        else np.zeros((1, 1, 1, 1), dtype=np.float64)
+    )
+    slice_count = max(nz - 1, 0)
+    slice_min = np.ones(slice_count, dtype=np.float64)
+    slice_max = np.ones(slice_count, dtype=np.float64)
+    slice_low = np.zeros(slice_count, dtype=np.float64)
+    slice_high = np.zeros(slice_count, dtype=np.float64)
+    inv_sx = 1.0 / float(voxel_sizes_mm[0])
+    inv_sy = 1.0 / float(voxel_sizes_mm[1])
+    inv_sz = 1.0 / float(voxel_sizes_mm[2])
+    for z in prange(slice_count):
+        local_min = 1.0
+        local_max = 1.0
+        local_low = 0.0
+        local_high = 0.0
         for y in range(ny - 1):
             for x in range(nx - 1):
                 for corner in range(8):
-                    for column in range(3):
-                        bx = x + _JACOBIAN_COLUMN_OFFSETS[corner, column, 0]
-                        by = y + _JACOBIAN_COLUMN_OFFSETS[corner, column, 1]
-                        bz = z + _JACOBIAN_COLUMN_OFFSETS[corner, column, 2]
-                        ex, ey, ez = bx, by, bz
-                        if column == 0:
-                            ex += 1
-                        elif column == 1:
-                            ey += 1
-                        else:
-                            ez += 1
-                        for component in range(3):
-                            matrix[component, column] = float(
-                                warp[ex, ey, ez, component]
-                                - warp[bx, by, bz, component]
-                            ) / float(voxel_sizes_mm[component])
-                    determinant = _determinant(matrix)
-                    if determinant < statistics[0]:
-                        statistics[0] = determinant
-                    if determinant > statistics[1]:
-                        statistics[1] = determinant
+                    bx0 = x + _JACOBIAN_COLUMN_OFFSETS[corner, 0, 0]
+                    by0 = y + _JACOBIAN_COLUMN_OFFSETS[corner, 0, 1]
+                    bz0 = z + _JACOBIAN_COLUMN_OFFSETS[corner, 0, 2]
+                    bx1 = x + _JACOBIAN_COLUMN_OFFSETS[corner, 1, 0]
+                    by1 = y + _JACOBIAN_COLUMN_OFFSETS[corner, 1, 1]
+                    bz1 = z + _JACOBIAN_COLUMN_OFFSETS[corner, 1, 2]
+                    bx2 = x + _JACOBIAN_COLUMN_OFFSETS[corner, 2, 0]
+                    by2 = y + _JACOBIAN_COLUMN_OFFSETS[corner, 2, 1]
+                    bz2 = z + _JACOBIAN_COLUMN_OFFSETS[corner, 2, 2]
+                    m00 = (float(warp[bx0 + 1, by0, bz0, 0]) - float(warp[bx0, by0, bz0, 0])) * inv_sx
+                    m10 = (float(warp[bx0 + 1, by0, bz0, 1]) - float(warp[bx0, by0, bz0, 1])) * inv_sy
+                    m20 = (float(warp[bx0 + 1, by0, bz0, 2]) - float(warp[bx0, by0, bz0, 2])) * inv_sz
+                    m01 = (float(warp[bx1, by1 + 1, bz1, 0]) - float(warp[bx1, by1, bz1, 0])) * inv_sx
+                    m11 = (float(warp[bx1, by1 + 1, bz1, 1]) - float(warp[bx1, by1, bz1, 1])) * inv_sy
+                    m21 = (float(warp[bx1, by1 + 1, bz1, 2]) - float(warp[bx1, by1, bz1, 2])) * inv_sz
+                    m02 = (float(warp[bx2, by2, bz2 + 1, 0]) - float(warp[bx2, by2, bz2, 0])) * inv_sx
+                    m12 = (float(warp[bx2, by2, bz2 + 1, 1]) - float(warp[bx2, by2, bz2, 1])) * inv_sy
+                    m22 = (float(warp[bx2, by2, bz2 + 1, 2]) - float(warp[bx2, by2, bz2, 2])) * inv_sz
+                    determinant = _determinant_scalars(
+                        m00, m01, m02, m10, m11, m12, m20, m21, m22
+                    )
+                    if determinant < local_min:
+                        local_min = determinant
+                    if determinant > local_max:
+                        local_max = determinant
                     if determinant < minimum:
-                        statistics[2] += 1.0
+                        local_low += 1.0
                     if determinant > maximum:
-                        statistics[3] += 1.0
+                        local_high += 1.0
                     if store_volume:
-                        jacobians[x, y, z, corner] = np.float32(determinant)
+                        jacobians[x, y, z, corner] = determinant
+        slice_min[z] = local_min
+        slice_max[z] = local_max
+        slice_low[z] = local_low
+        slice_high[z] = local_high
+    statistics = np.asarray([1.0, 1.0, 0.0, 0.0], dtype=np.float64)
+    for z in range(slice_count):
+        if slice_min[z] < statistics[0]:
+            statistics[0] = slice_min[z]
+        if slice_max[z] > statistics[1]:
+            statistics[1] = slice_max[z]
+        statistics[2] += slice_low[z]
+        statistics[3] += slice_high[z]
     return jacobians, statistics
 
 
-@njit(cache=True)
+@njit(cache=True, parallel=True, fastmath=False)
 def _gradient_calculation(
     warp: np.ndarray, voxel_sizes_mm: np.ndarray
 ) -> np.ndarray:
-    """Reproduce the periodic boundaries and component scaling of ``grad_calc``."""
+    """Compute periodic forward-difference gradients in float64."""
 
     nx, ny, nz, _ = warp.shape
-    gradient = np.empty((nx, ny, nz, 3, 3), dtype=np.float32)
-    for z in range(nz):
+    gradient = np.empty((nx, ny, nz, 3, 3), dtype=np.float64)
+    inv_sx = 1.0 / float(voxel_sizes_mm[0])
+    inv_sy = 1.0 / float(voxel_sizes_mm[1])
+    inv_sz = 1.0 / float(voxel_sizes_mm[2])
+    scales = (inv_sx, inv_sy, inv_sz)
+    for z in prange(nz):
         z2 = 0 if z + 1 == nz else z + 1
         for y in range(ny):
             y2 = 0 if y + 1 == ny else y + 1
             for x in range(nx):
                 x2 = 0 if x + 1 == nx else x + 1
                 for component in range(3):
-                    scale = np.float32(voxel_sizes_mm[component])
+                    inv_scale = scales[component]
+                    center = float(warp[x, y, z, component])
                     gradient[x, y, z, component, 0] = (
-                        warp[x2, y, z, component] - warp[x, y, z, component]
-                    ) / scale
+                        float(warp[x2, y, z, component]) - center
+                    ) * inv_scale
                     gradient[x, y, z, component, 1] = (
-                        warp[x, y2, z, component] - warp[x, y, z, component]
-                    ) / scale
+                        float(warp[x, y2, z, component]) - center
+                    ) * inv_scale
                     gradient[x, y, z, component, 2] = (
-                        warp[x, y, z2, component] - warp[x, y, z, component]
-                    ) / scale
+                        float(warp[x, y, z2, component]) - center
+                    ) * inv_scale
     return gradient
 
 
-@njit(cache=True)
+@njit(cache=True, fastmath=False)
 def _limit_gradient(
     gradient: np.ndarray,
     jacobians: np.ndarray,
     minimum: float,
     maximum: float,
 ) -> None:
-    """Pull out-of-range matrices toward identity in ``limit_grad`` in-place corner order."""
+    """Pull out-of-range Jacobian corners toward identity in-place."""
 
     nx, ny, nz = gradient.shape[:3]
     matrix = np.empty((3, 3), dtype=np.float64)
@@ -164,105 +200,88 @@ def _limit_gradient(
                             matrix[component, column] = gradient[
                                 ox, oy, oz, component, column
                             ]
-                    determinant = _determinant(matrix)
-                    alpha = np.float32(0.0)
-                    while determinant > maximum or determinant < minimum:
-                        alpha = np.float32(alpha + np.float32(0.1))
-                        if alpha > 1.0:
-                            alpha = np.float32(1.0)
+                    determinant = _determinant_scalars(
+                        matrix[0, 0], matrix[0, 1], matrix[0, 2],
+                        matrix[1, 0], matrix[1, 1], matrix[1, 2],
+                        matrix[2, 0], matrix[2, 1], matrix[2, 2],
+                    )
+                    alpha = 0.0
+                    steps = 0
+                    while (determinant > maximum or determinant < minimum) and steps < 10:
+                        steps += 1
+                        alpha = min(1.0, alpha + 0.1)
+                        one_minus = 1.0 - alpha
                         for row in range(3):
                             for column in range(3):
                                 identity = 1.0 if row == column else 0.0
                                 candidate[row, column] = (
-                                    (1.0 - float(alpha)) * matrix[row, column]
-                                    + float(alpha) * identity
+                                    one_minus * matrix[row, column] + alpha * identity
                                 )
-                        determinant = _determinant(candidate)
-                    alpha = np.float32(alpha + np.float32(0.1))
-                    if alpha > 1.0:
-                        alpha = np.float32(1.0)
+                        determinant = _determinant_scalars(
+                            candidate[0, 0], candidate[0, 1], candidate[0, 2],
+                            candidate[1, 0], candidate[1, 1], candidate[1, 2],
+                            candidate[2, 0], candidate[2, 1], candidate[2, 2],
+                        )
+                    alpha = min(1.0, alpha + 0.1)
+                    one_minus = 1.0 - alpha
                     for column in range(3):
                         ox = x + _JACOBIAN_COLUMN_OFFSETS[corner, column, 0]
                         oy = y + _JACOBIAN_COLUMN_OFFSETS[corner, column, 1]
                         oz = z + _JACOBIAN_COLUMN_OFFSETS[corner, column, 2]
                         for row in range(3):
                             identity = 1.0 if row == column else 0.0
-                            gradient[ox, oy, oz, row, column] = np.float32(
-                                (1.0 - float(alpha)) * matrix[row, column]
-                                + float(alpha) * identity
+                            gradient[ox, oy, oz, row, column] = (
+                                one_minus * matrix[row, column] + alpha * identity
                             )
-
-
-def _fsl_fft3(values: np.ndarray, *, inverse: bool) -> np.ndarray:
-    """Transform along x/y/z, returning to FSL float storage after each direction."""
-
-    source = np.asarray(values)
-    transformed = np.asarray(source.real, dtype=np.float32).astype(np.complex128)
-    transformed += 1j * np.asarray(source.imag, dtype=np.float32)
-    transform = fft.ifft if inverse else fft.fft
-    for axis in range(3):
-        transformed = transform(transformed, axis=axis)
-        real = np.asarray(transformed.real, dtype=np.float32)
-        imaginary = np.asarray(transformed.imag, dtype=np.float32)
-        transformed = real.astype(np.complex128) + 1j * imaginary
-    return transformed
 
 
 def _integrate_gradient_field(
     gradient: np.ndarray,
     voxel_sizes_mm: np.ndarray,
     means: np.ndarray,
+    *,
+    workers: int = 1,
 ) -> np.ndarray:
-    """Reproduce FSL's frequency-domain integrable-gradient projection and mean recovery."""
+    """Project gradients onto an integrable field via real-valued 3D FFTs."""
 
     nx, ny, nz = gradient.shape[:3]
-    x = np.arange(nx, dtype=np.float32)
-    y = np.arange(ny, dtype=np.float32)
-    z = np.arange(nz, dtype=np.float32)
-    two_pi = np.float32(2.0 * np.pi)
-    cosx = np.cos(two_pi * x / np.float32(nx)).astype(np.float32)
-    sinx = np.sin(two_pi * x / np.float32(nx)).astype(np.float32)
-    cosy = np.cos(two_pi * y / np.float32(ny)).astype(np.float32)
-    siny = np.sin(two_pi * y / np.float32(ny)).astype(np.float32)
-    cosz = np.cos(two_pi * z / np.float32(nz)).astype(np.float32)
-    sinz = np.sin(two_pi * z / np.float32(nz)).astype(np.float32)
+    rz = nz // 2 + 1
+    two_pi = 2.0 * np.pi
+    cosx = np.cos(two_pi * np.arange(nx, dtype=np.float64) / nx)
+    sinx = np.sin(two_pi * np.arange(nx, dtype=np.float64) / nx)
+    cosy = np.cos(two_pi * np.arange(ny, dtype=np.float64) / ny)
+    siny = np.sin(two_pi * np.arange(ny, dtype=np.float64) / ny)
+    cosz = np.cos(two_pi * np.arange(rz, dtype=np.float64) / nz)
+    sinz = np.sin(two_pi * np.arange(rz, dtype=np.float64) / nz)
     norm = (
-        np.float32(6.0)
-        - np.float32(2.0) * cosx[:, None, None]
-        - np.float32(2.0) * cosy[None, :, None]
-        - np.float32(2.0) * cosz[None, None, :]
-    ).astype(np.float32)
+        6.0
+        - 2.0 * cosx[:, None, None]
+        - 2.0 * cosy[None, :, None]
+        - 2.0 * cosz[None, None, :]
+    )
+    nonzero = np.abs(norm) > 1.0e-12
+    fx_c = (cosx - 1.0)[:, None, None]
+    fx_s = sinx[:, None, None]
+    fy_c = (cosy - 1.0)[None, :, None]
+    fy_s = siny[None, :, None]
+    fz_c = (cosz - 1.0)[None, None, :]
+    fz_s = sinz[None, None, :]
+
     output = np.empty(gradient.shape[:3] + (3,), dtype=np.float32)
     for component in range(3):
-        spectra = tuple(
-            _fsl_fft3(gradient[..., component, axis], inverse=False)
-            for axis in range(3)
+        numerator = np.zeros(norm.shape, dtype=np.complex128)
+        for axis, (fc, fs) in enumerate(((fx_c, fx_s), (fy_c, fy_s), (fz_c, fz_s))):
+            spectrum = fft.rfftn(gradient[..., component, axis], workers=workers)
+            numerator.real += spectrum.real * fc + spectrum.imag * fs
+            numerator.imag += spectrum.imag * fc - spectrum.real * fs
+        integrated_spectrum = np.zeros(norm.shape, dtype=np.complex128)
+        integrated_spectrum[nonzero] = numerator[nonzero] / norm[nonzero]
+        spatial = fft.irfftn(
+            integrated_spectrum, s=(nx, ny, nz), workers=workers
         )
-        real = (
-            spectra[0].real * (cosx[:, None, None] - np.float32(1.0))
-            + spectra[0].imag * sinx[:, None, None]
-        ).astype(np.float32)
-        imaginary = (
-            spectra[0].imag * (cosx[:, None, None] - np.float32(1.0))
-            - spectra[0].real * sinx[:, None, None]
-        ).astype(np.float32)
-        real += spectra[1].real * (cosy[None, :, None] - np.float32(1.0))
-        real += spectra[1].imag * siny[None, :, None]
-        imaginary += spectra[1].imag * (cosy[None, :, None] - np.float32(1.0))
-        imaginary -= spectra[1].real * siny[None, :, None]
-        real += spectra[2].real * (cosz[None, None, :] - np.float32(1.0))
-        real += spectra[2].imag * sinz[None, None, :]
-        imaginary += spectra[2].imag * (cosz[None, None, :] - np.float32(1.0))
-        imaginary -= spectra[2].real * sinz[None, None, :]
-        nonzero = np.abs(norm) > np.float32(1.0e-12)
-        integrated_spectrum = np.zeros(norm.shape, dtype=np.complex64)
-        integrated_spectrum.real[nonzero] = real[nonzero] / norm[nonzero]
-        integrated_spectrum.imag[nonzero] = imaginary[nonzero] / norm[nonzero]
-        spatial = _fsl_fft3(integrated_spectrum, inverse=True).real.astype(np.float32)
         output[..., component] = (
-            spatial * np.float32(voxel_sizes_mm[component])
-            + np.float32(means[component])
-        )
+            spatial * float(voxel_sizes_mm[component]) + float(means[component])
+        ).astype(np.float32)
     return output
 
 
@@ -272,11 +291,12 @@ def fsl_constrain_topology(
     *,
     minimum_jacobian: float = 0.01,
     maximum_jacobian: float = 100.0,
+    workers: int = 1,
 ) -> np.ndarray:
     """Run up to nine inner projection rounds from ``warpfns::constrain_topology``."""
 
     warp = np.asarray(absolute_warp, dtype=np.float32)
-    voxel_sizes = np.asarray(voxel_sizes_mm, dtype=np.float32)
+    voxel_sizes = np.asarray(voxel_sizes_mm, dtype=np.float64)
     if warp.ndim != 4 or warp.shape[-1] != 3 or not np.all(np.isfinite(warp)):
         raise ValueError("absolute warp must be finite with shape (x, y, z, 3)")
     if (
@@ -291,25 +311,28 @@ def fsl_constrain_topology(
         or minimum_jacobian >= maximum_jacobian
     ):
         raise ValueError("Jacobian bounds must be finite and increasing")
+    if not (minimum_jacobian <= 1.0 <= maximum_jacobian):
+        raise ValueError("Jacobian bounds must bracket the identity determinant 1.0")
     result = warp.copy()
-    _, statistics = _jacobian_check(
-        result, voxel_sizes, minimum_jacobian, maximum_jacobian, False
+    # Compute Jacobian volume once on the first check to avoid a duplicate pass.
+    jacobians, statistics = _jacobian_check(
+        result, voxel_sizes, minimum_jacobian, maximum_jacobian, True
     )
     iteration = 1
     while iteration < 10 and (statistics[2] > 0.5 or statistics[3] > 0.5):
         iteration += 1
-        means = np.asarray(
+        means = np.array(
             [np.mean(result[..., component], dtype=np.float64) for component in range(3)],
-            dtype=np.float32,
+            dtype=np.float64,
         )
         gradient = _gradient_calculation(result, voxel_sizes)
-        jacobians, _ = _jacobian_check(
-            result, voxel_sizes, minimum_jacobian, maximum_jacobian, True
-        )
         _limit_gradient(gradient, jacobians, minimum_jacobian, maximum_jacobian)
-        result = _integrate_gradient_field(gradient, voxel_sizes, means)
-        _, statistics = _jacobian_check(
-            result, voxel_sizes, minimum_jacobian, maximum_jacobian, False
+        result = _integrate_gradient_field(
+            gradient, voxel_sizes, means, workers=workers
+        )
+        need_volume = iteration < 10
+        jacobians, statistics = _jacobian_check(
+            result, voxel_sizes, minimum_jacobian, maximum_jacobian, need_volume
         )
     return result
 
@@ -321,7 +344,7 @@ def fsl_corner_jacobian_range(
     """Return the minimum and maximum corner-discretized Jacobians used by topology code."""
 
     warp = np.asarray(absolute_warp, dtype=np.float32)
-    voxel_sizes = np.asarray(voxel_sizes_mm, dtype=np.float32)
+    voxel_sizes = np.asarray(voxel_sizes_mm, dtype=np.float64)
     if warp.ndim != 4 or warp.shape[-1] != 3:
         raise ValueError("absolute warp must have shape (x, y, z, 3)")
     _, statistics = _jacobian_check(warp, voxel_sizes, -np.inf, np.inf, False)

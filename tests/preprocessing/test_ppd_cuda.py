@@ -1,4 +1,4 @@
-"""可选 PPD 后端的导入与失败边界；真实 GPU 数值比较另有实测记录。"""
+"""Import and failure boundaries for the optional PPD CUDA backend."""
 
 import builtins
 import sys
@@ -19,9 +19,14 @@ def _inputs():
 
 def test_ppd_cpu_does_not_import_cuda_and_cuda_dependency_error_is_explicit(monkeypatch):
     original = builtins.__import__
+    monkeypatch.delitem(
+        sys.modules,
+        "dwi2cond_xp.preprocessing.registration.backends.cuda.ppd",
+        raising=False,
+    )
 
     def without_cuda(name, *args, **kwargs):
-        if "ppd_cuda" in name:
+        if "ppd_cuda" in name or name.endswith("backends.cuda.ppd"):
             raise ImportError("CuPy is absent")
         return original(name, *args, **kwargs)
 

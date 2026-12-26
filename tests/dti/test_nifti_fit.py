@@ -123,7 +123,7 @@ def test_dtifit_and_fslmaths_decomposition_keep_distinct_negative_tensor_semanti
 def test_negative_tensor_fit_keeps_dtifit_maps_and_zero_header_calibration(
     tmp_path: Path,
 ) -> None:
-    """单次分解不能把 dtifit 负谱派生图误改成 fslmaths 的清零输出。"""
+    """Single-pass decomposition must preserve dtifit negative-spectrum maps rather than zeroing them."""
 
     paths, bvals, bvecs = _write_fixture(tmp_path)
     image = nib.load(paths["data"])
@@ -488,7 +488,7 @@ def test_dtifit_outputs_use_fsl_units_intents_and_calibration(tmp_path: Path) ->
 
 @pytest.mark.parametrize("selected", ([1, 2, 3], [3, 0, 2]))
 def test_masked_volume_selection_preserves_order(selected):
-    # 连续视图与非连续索引均保持原掩膜顺序、卷顺序和非有限值。
+    # Both contiguous views and fancy indexing preserve mask order, volume order, and non-finite values.
     from dwi2cond_xp.dti.nifti import _masked_selected_signals
     data = np.arange(2 * 3 * 2 * 4, dtype=np.float32).reshape(2, 3, 2, 4)
     data[1, 2, 1, 2] = np.nan

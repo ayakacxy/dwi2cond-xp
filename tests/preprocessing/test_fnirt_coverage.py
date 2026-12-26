@@ -1,4 +1,4 @@
-"""FNIRT 稀疏备用路径与输入边界，使用独立稠密数学参考。"""
+"""FNIRT sparse fallback paths and input bounds validated against a dense oracle."""
 
 import builtins
 
@@ -10,7 +10,7 @@ from dwi2cond_xp.preprocessing.registration import fnirt
 
 
 def _basis(shape, spacing):
-    """用 Kronecker 乘积独立构造体素最快的完整样条基底。"""
+    """Independently build the voxel-fastest full spline basis via Kronecker products."""
 
     axes = [csr_matrix(fnirt.spline_design_matrix(size, step))
             for size, step in zip(shape, spacing, strict=True)]
@@ -56,7 +56,7 @@ def test_symmetric_sparse_support_kernel_matches_dense_products(monkeypatch, cou
                         fnirt._symmetric_spline_jtj_values_fsl_order.py_func)
     monkeypatch.setattr(fnirt, "_spline_support_lower_bound",
                         fnirt._spline_support_lower_bound.py_func)
-    # 列支持域含空洞和交错首位置，检查二分定位及逐体素交集推进。
+    # Column supports include gaps and staggered starts to test binary-search intersection.
     dense = np.array([[0., 2., 0.], [1., 0., 0.], [0., 0., 3.],
                       [4., 5., 0.], [0., 6., 7.], [8., 0., 9.]])
     weights = tuple(np.linspace(-.3 + index, 1.1 + index, dense.shape[0])
@@ -66,7 +66,7 @@ def test_symmetric_sparse_support_kernel_matches_dense_products(monkeypatch, cou
         expected = dense.T @ (np.asarray(weight, np.float32)[:, None] * dense)
         np.testing.assert_allclose(block.toarray(), expected, atol=1e-13, rtol=1e-14)
         np.testing.assert_array_equal(block.toarray(), block.T.toarray())
-    # 空列和完整零基底都必须输出精确零，无支持域越界读。
+    # Empty columns and zero bases must produce exact zeros without out-of-bounds reads.
     empty = fnirt._symmetric_spline_jtj_blocks(csr_matrix(dense.shape), weights, (3, 1, 1), 2)
     assert all(block.nnz == 0 for block in empty)
 
@@ -138,7 +138,7 @@ def test_hessian_single_worker_and_explicit_basis_match_independent_products(mon
         assert symmetric and workers == 2
         np.testing.assert_array_equal(selection, selected)
         builder_calls.append(len(weights))
-        # 外部后端接口仍执行真实稀疏核，结果由上方独立稠密公式核验。
+        # Exercise the real sparse kernel via the external backend interface.
         return fnirt._symmetric_spline_jtj_blocks(basis[selection], weights,
                                                  coefficient_shape, workers)
 

@@ -184,7 +184,7 @@ def test_nomoco_validates_worker_count(tmp_path: Path) -> None:
 def test_nomoco_reuses_preparation_without_changing_fit_or_raw_values(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """复用准备结果仍保留原始负值、独立 clamp 与完整 WLS 输出。"""
+    """Reusing prepared results preserves raw negatives, independent clamping, and WLS output."""
 
     dwi, bvals, bvecs, grad_dev = _write_fixture(tmp_path)
     original = dwi.read_bytes()

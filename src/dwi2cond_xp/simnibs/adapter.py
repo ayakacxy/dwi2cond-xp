@@ -130,7 +130,7 @@ def tensor_to_mesh_conductivity(
 
 
 def _source_sha256(path: Path) -> str:
-    """计算文件校验值，供消费方法和原始张量的来源记录使用。"""
+    """Compute a file digest for consumer method and source tensor provenance."""
 
     digest = hashlib.sha256()
     with path.open("rb") as handle:
@@ -143,7 +143,7 @@ def describe_simnibs_tensor_consumer(
     tensor_file: str | Path, *, basis_mode: str = "physical",
     eigensystem_mode: str = "stable",
 ) -> dict[str, Any]:
-    """记录原张量和显式算法设置；不重写张量文件。"""
+    """Record source tensor path and explicit algorithm settings without rewriting the file."""
 
     if eigensystem_mode not in {"stable", "simnibs46-literal"}:
         raise ValueError("eigensystem_mode must be stable or simnibs46-literal")
@@ -174,7 +174,7 @@ def describe_simnibs_tensor_consumer(
 
 
 def _clone_function(function, globals_replacements):
-    """复制单个函数的名字空间，不改第三方模块的全局变量。"""
+    """Copy one function's global namespace without mutating third-party module globals."""
 
     namespace = dict(function.__globals__)
     namespace.update(globals_replacements)
@@ -188,10 +188,10 @@ def bind_simnibs_tensor_consumer(
     consumer, tensor_file: str | Path, *, basis_mode: str = "physical",
     eigensystem_mode: str = "stable", leadfield: bool = False,
 ) -> dict[str, Any]:
-    """绑定当前实例的方法，保留官方采样、组织缩放、FEM 和输出逻辑。
+    """Bind instance methods while keeping official sampling, tissue scaling, FEM, and output logic.
 
-    TDCSLEADFIELD 使用静态 SimuList 调用，故仅复制其 run 的全局名字空间，
-    将那一次调用指向当前实例的消费方法。原类、模块和其他实例均不变。
+    TDCSLEADFIELD calls SimuList statically, so copy only its run namespace and
+    redirect that single call to this instance's consumer without mutating the module.
     """
 
     import simnibs
@@ -214,7 +214,7 @@ def bind_simnibs_tensor_consumer(
         upstream_method.__globals__.get("simnibs") is not simnibs):
         raise RuntimeError("SimNIBS 4.6 conductivity hook differs from the expected implementation")
     def selected_cond(*args, **kwargs):
-        """只变换已采样的组织张量，避免分配完整头部的张量副本。"""
+        """Transform only sampled tissue tensors to avoid copying the entire head volume."""
 
         basis = None
         volume = kwargs.get("anisotropy_volume")
@@ -224,7 +224,7 @@ def bind_simnibs_tensor_consumer(
         local_cond = upstream_cond
         if basis is not None or eigensystem_mode == "stable":
             def selected_eigensystem(tensors):
-                """每个组织在上游分解入口只作一次物理方向变换。"""
+                """Apply physical orientation once per tissue before upstream decomposition."""
 
                 if basis is not None:
                     tensors = np.einsum(
@@ -237,7 +237,7 @@ def bind_simnibs_tensor_consumer(
             )
         return local_cond(*args, **kwargs)
 
-    # 此代理仅属于复制的方法，第三方模块的 simnibs 引用保持不变。
+    # This proxy belongs solely to the copied method; third-party simnibs stays unchanged.
     scoped_simnibs = SimpleNamespace(utils=SimpleNamespace(
         cond_utils=SimpleNamespace(cond2elmdata=selected_cond)
     ))
@@ -253,7 +253,7 @@ def bind_simnibs_tensor_consumer(
             raise RuntimeError("SimNIBS 4.6 lead-field static conductivity call differs from the expected implementation")
 
         class ScopedSimuList:
-            """只为本实例的 run 提供静态消费入口。"""
+            """Expose the static consumer entry solely for this instance's run method."""
 
             @staticmethod
             def cond2elmdata(instance, *args, **kwargs):

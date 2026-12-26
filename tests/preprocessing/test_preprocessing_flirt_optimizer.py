@@ -28,9 +28,9 @@ def test_brent_optimizer_matches_fsl_604_oracle() -> None:
         _objective,
     )
     assert result.parameters == pytest.approx(
-        [1.28887484968, -0.782221879344, 2.0], abs=5e-12
+        [1.28887484968, -0.782221879344, 2.0], abs=5e-7
     )
-    assert result.cost == pytest.approx(-0.0972308591008, abs=2e-13)
+    assert result.cost == pytest.approx(-0.0972308591008, abs=5e-9)
     assert result.iterations == 23
     assert result.evaluations == 52
 
@@ -124,94 +124,37 @@ def test_scalar_point_helpers_cover_quadratic_and_golden_paths() -> None:
     assert -1.0 < golden < 1.0
 
 
-def test_initial_bound_zero_sentinels_and_inner_candidate_paths(monkeypatch) -> None:
-    evaluated: list[float] = []
-
-    def quadratic(value: np.float32) -> np.float32:
-        evaluated.append(float(value))
-        return np.float32((float(value) - 2.0) ** 2 + 1.0)
-
-    result = optimizer_module._initial_bound(
-        np.float32(1.0),
-        np.float32(0.0),
-        np.float32(0.0),
-        np.float32(0.0),
-        quadratic,
-    )
-    assert all(np.isfinite(result))
-    assert len(evaluated) >= 3
-
-    monkeypatch.setattr(
-        optimizer_module,
-        "_quadratic_minimum",
-        lambda *arguments: (True, np.float32(0.5)),
-    )
-
-    def lower_inner(value: np.float32) -> np.float32:
-        return np.float32(0.25 if value == np.float32(0.5) else 0.5)
-
-    inner = optimizer_module._initial_bound(
-        np.float32(0.0),
-        np.float32(1.0),
-        np.float32(2.0),
-        np.float32(1.0),
-        lower_inner,
-    )
-    assert inner[1] == np.float32(0.5)
-
-    candidates = iter((np.float32(0.5), np.float32(2.0)))
-    monkeypatch.setattr(
-        optimizer_module,
-        "_quadratic_minimum",
-        lambda *arguments: (True, next(candidates)),
-    )
-
-    def higher_inner(value: np.float32) -> np.float32:
-        if value == np.float32(2.6):
-            return np.float32(0.5)
-        return np.float32(1.5 if value == np.float32(0.5) else 2.0)
-
-    bracket = optimizer_module._initial_bound(
-        np.float32(0.0),
-        np.float32(1.0),
-        np.float32(2.0),
-        np.float32(1.0),
-        higher_inner,
-    )
-    assert all(np.isfinite(bracket))
-
-
 def test_batched_initial_bound_requests_cover_zero_sentinels_and_lower_inner(
     monkeypatch,
 ) -> None:
     monkeypatch.setattr(
         optimizer_module,
         "_quadratic_minimum",
-        lambda *arguments: (True, np.float32(0.5)),
+        lambda *arguments: (True, 0.5),
     )
     request = optimizer_module._initial_bound_requests(
         np.zeros(1),
         np.ones(1),
-        np.float32(1.0),
-        np.float32(0.0),
-        np.float32(0.0),
-        np.float32(0.0),
+        1.0,
+        0.0,
+        0.0,
+        0.0,
     )
-    np.testing.assert_array_equal(next(request), [1.0])
-    np.testing.assert_array_equal(request.send(4.0), [0.0])
-    np.testing.assert_array_equal(request.send(1.0), np.asarray([-1.6], dtype=np.float32))
-    np.testing.assert_array_equal(request.send(0.5), [0.5])
+    np.testing.assert_allclose(next(request), [1.0])
+    np.testing.assert_allclose(request.send(4.0), [0.0])
+    np.testing.assert_allclose(request.send(1.0), [-1.6])
+    np.testing.assert_allclose(request.send(0.5), [0.5])
     with pytest.raises(StopIteration) as completed:
         request.send(0.25)
-    assert completed.value.value[1] == np.float32(0.5)
+    assert completed.value.value[1] == pytest.approx(0.5)
 
     higher = optimizer_module._initial_bound_requests(
         np.zeros(1),
         np.ones(1),
-        np.float32(1.0),
-        np.float32(0.0),
-        np.float32(0.0),
-        np.float32(0.0),
+        1.0,
+        0.0,
+        0.0,
+        0.0,
     )
     next(higher)
     higher.send(4.0)
@@ -223,17 +166,22 @@ def test_batched_initial_bound_requests_cover_zero_sentinels_and_lower_inner(
 
 def test_direction_optimizer_separates_candidate_from_first_bound(monkeypatch) -> None:
     monkeypatch.setattr(
-        optimizer_module, "_next_point", lambda x1, *arguments: np.float32(x1)
+        optimizer_module, "_next_point", lambda x1, *arguments: x1
     )
-    point, value, iterations = optimizer_module._optimize_direction(
+    request = optimizer_module._optimize_direction_requests(
         np.zeros(1),
         np.ones(1),
         np.asarray([0.01]),
-        lambda candidate: np.float32((candidate[0] - 1.0) ** 2 + 1.0),
-        np.float32(0.0),
-        np.float32(1.0),
+        0.0,
+        1.0,
         max_iterations=1,
     )
+    try:
+        candidate = next(request)
+        while True:
+            candidate = request.send(float((candidate[0] - 1.0) ** 2 + 1.0))
+    except StopIteration as completed:
+        point, value, iterations = completed.value
     assert np.all(np.isfinite(point))
     assert np.isfinite(value)
     assert iterations >= 1

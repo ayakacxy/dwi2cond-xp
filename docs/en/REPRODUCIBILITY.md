@@ -8,11 +8,11 @@
 
 `dwi2cond-xp` targets Python 3.11 with pinned NumPy `2.3.0` and Numba `0.64.0`. SimNIBS-facing workflows require SimNIBS `4.6.0`; the tensor-processing core runs without SimNIBS.
 
-To install into an existing SimNIBS 4.6.0 environment without altering its dependencies, download the wheel from the [v0.4.0 release page](https://github.com/ayakacxy/dwi2cond-xp/releases/tag/v0.4.0) and run:
+To install into an existing SimNIBS 4.6.0 environment without altering its dependencies, download the wheel from the [v0.6.0 release page](https://github.com/ayakacxy/dwi2cond-xp/releases/tag/v0.6.0) and run:
 
 ```bash
 conda activate simnibs
-python -m pip install --no-deps dwi2cond_xp-0.4.0-py3-none-any.whl
+python -m pip install --no-deps dwi2cond_xp-0.6.0-py3-none-any.whl
 python -c "import simnibs, dwi2cond_xp; assert simnibs.__version__ == '4.6.0'"
 python -m pip check
 ```
@@ -36,7 +36,7 @@ Activate it with `source .venv/bin/activate` (Linux/macOS) or `.venv\Scripts\Act
 
 ### Development and packaging
 
-Install `.[test,release,viz]` for development and release tools. During development, run Ruff and the tests for affected modules; for documentation changes, check links, versions, and examples. The full numerical suite is `python scripts/run_coverage.py`, which runs unit tests plus synthetic TOPUP/EDDY/FNIRT CLI paths and enforces 100% statement coverage.
+Install `.[test,release,viz]` for development and release tools. Run `pytest -m "not slow" -q` for the standard regression suite, `pytest -q` for the full suite, and `scripts/check_markdown_links.py` plus `scripts/verify_version.py` after documentation updates. Optional coverage reports can be generated with `python scripts/run_coverage.py`.
 
 Build and verify distributions with:
 
@@ -74,13 +74,13 @@ Each release includes a wheel, source archive, CycloneDX SBOM, and `SHA256SUMS`.
 
 ## CPU and optional CUDA
 
-FNIRT Hessian assembly and PPD run on CPU by default and do not require CUDA or CuPy. Enabling `--fnirt-device cuda` requires Numba CUDA, an NVIDIA driver, and a compatible CUDA toolkit; `--ppd-device cuda` additionally requires CuPy. These optional packages are not installed with the base wheel.
+FNIRT Hessian assembly, PCG solving, and PPD default to the pure Python + Numba CPU backend across Linux, macOS, and Windows, requiring neither CUDA nor CuPy. Enabling `--fnirt-device cuda` or `--ppd-device cuda` requires an NVIDIA driver, compatible CUDA toolkit, Numba CUDA, and compatible CuPy; these optional packages are not installed with the base wheel.
 
-The reference CUDA environment used for testing was Linux, NVIDIA RTX 2080 Ti, CUDA 12.8, Numba 0.64.0, and CuPy 14.2.0. See [Validation](VALIDATION.md) and [Benchmarks](BENCHMARKS.md) for platform tests and GPU timings.
+The `v0.6.0` reference CUDA test environment was Linux, NVIDIA RTX 2080 Ti, CUDA 12.8, Numba 0.64.0, and CuPy 14.2.0. See [Validation](VALIDATION.md) and [Benchmarks](BENCHMARKS.md) for numerical and timing measurements.
 
 ## Optional reference tools
 
-Numerical comparisons against upstream tools use locally installed FSL 6.0.4 and SimNIBS 4.6.0. FSL is neither downloaded by CI nor required at runtime; reference tests skip automatically when those tools are absent. See [FSL reference](FSL_REFERENCE.md) for script hashes and comparison fixtures.
+Numerical comparisons against upstream tools use locally installed FSL 6.0.4 and SimNIBS 4.6.0. FSL is never required at runtime; reference tests skip automatically when those tools are absent. See [FSL reference](FSL_REFERENCE.md) for script hashes and comparison fixtures.
 
 ## Reproducing real-data runs
 

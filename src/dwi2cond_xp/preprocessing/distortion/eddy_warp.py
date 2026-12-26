@@ -7,12 +7,9 @@ from dataclasses import dataclass
 import numpy as np
 from numba import njit, prange
 
-from dwi2cond_xp.core.runtime import set_available_numba_threads
 from .topup import (
     _cubic_derivative_weight,
     _cubic_weight,
-    _fsl_affine_inverse_4x4,
-    _fsl_matrix_multiply_4x4,
     _fsl_periodic_cubic_coefficients,
     _topup_movement_matrix,
 )
@@ -159,14 +156,13 @@ def _invert_displacement_lines(
             ):
                 source_index += 1
             if source_index > 0 and source_index < line_length:
-                lower = forward[source_index - 1, second, third]
-                upper = forward[source_index, second, third]
+                lower = float(forward[source_index - 1, second, third])
+                upper = float(forward[source_index, second, third])
                 inverse[output_index, second, third] = np.float32(
-                    source_index
-                    - output_index
+                    float(source_index - output_index)
                     - 1.0
-                    + np.float32(output_index + 1 - source_index - lower)
-                    / np.float32(upper + 1.0 - lower)
+                    + (float(output_index + 1 - source_index) - lower)
+                    / (upper + 1.0 - lower)
                 )
                 output_mask[output_index, second, third] = input_mask[
                     source_index - 1, second, third
@@ -394,8 +390,10 @@ def _sample_fsl_zeropad_cubic_translation(
                 coordinate_z = float(z)
                 if axis == 0:
                     coordinate_x -= translation_voxels
-                else:
+                elif axis == 1:
                     coordinate_y -= translation_voxels
+                else:
+                    coordinate_z -= translation_voxels
                 if (
                     coordinate_x < 0.0
                     or coordinate_x > nx - 1
@@ -443,145 +441,132 @@ def _sample_fsl_zeropad_cubic_translation(
                 if axis == 0:
                     low = int(np.floor(coordinate_x))
                     high = min(low + 1, nx - 1)
-                    remainder = np.float32(coordinate_x - low)
+                    remainder = coordinate_x - float(low)
                     output_mask[x, y, z] = np.float32(
-                        joint_mask[low, y, z] * (np.float32(1.0) - remainder)
-                        + joint_mask[high, y, z] * remainder
+                        float(joint_mask[low, y, z]) * (1.0 - remainder)
+                        + float(joint_mask[high, y, z]) * remainder
                     )
                 else:
                     low = int(np.floor(coordinate_y))
                     high = min(low + 1, ny - 1)
-                    remainder = np.float32(coordinate_y - low)
+                    remainder = coordinate_y - float(low)
                     output_mask[x, y, z] = np.float32(
-                        joint_mask[x, low, z] * (np.float32(1.0) - remainder)
-                        + joint_mask[x, high, z] * remainder
+                        float(joint_mask[x, low, z]) * (1.0 - remainder)
+                        + float(joint_mask[x, high, z]) * remainder
                     )
     return output, output_mask
 
 
-@njit(cache=True, parallel=True, nogil=True)
+@njit(cache=True, parallel=True, nogil=True, fastmath=False)
 def _sample_fsl_zeropad_cubic_affine(
     coefficients: np.ndarray,
     joint_mask: np.ndarray,
     pull_matrix: np.ndarray,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Apply NEWIMAGE spline/linear affine sampling with zero extrapolation."""
+    """Apply NEWIMAGE spline/linear affine sampling using separable 1D weights."""
 
     nx, ny, nz = coefficients.shape
     output = np.zeros(coefficients.shape, dtype=np.float32)
     output_mask = np.zeros(coefficients.shape, dtype=np.float32)
-    matrix = pull_matrix.astype(np.float32)
+    m00, m01, m02, m03 = float(pull_matrix[0, 0]), float(pull_matrix[0, 1]), float(pull_matrix[0, 2]), float(pull_matrix[0, 3])
+    m10, m11, m12, m13 = float(pull_matrix[1, 0]), float(pull_matrix[1, 1]), float(pull_matrix[1, 2]), float(pull_matrix[1, 3])
+    m20, m21, m22, m23 = float(pull_matrix[2, 0]), float(pull_matrix[2, 1]), float(pull_matrix[2, 2]), float(pull_matrix[2, 3])
+    tol = 1.0e-8
     for z in prange(nz):
-        float_z = np.float32(z)
+        wx = np.empty(4, dtype=np.float64)
+        wy = np.empty(4, dtype=np.float64)
+        wz = np.empty(4, dtype=np.float64)
+        ix = np.empty(4, dtype=np.int64)
+        iy = np.empty(4, dtype=np.int64)
+        iz = np.empty(4, dtype=np.int64)
+        fz = float(z)
         for x in range(nx):
-            float_x = np.float32(x)
-            coordinate_x = np.float32(
-                np.float32(matrix[0, 0] * float_x + matrix[0, 2] * float_z)
-                + matrix[0, 3]
-            )
-            coordinate_y = np.float32(
-                np.float32(matrix[1, 0] * float_x + matrix[1, 2] * float_z)
-                + matrix[1, 3]
-            )
-            coordinate_z = np.float32(
-                np.float32(matrix[2, 0] * float_x + matrix[2, 2] * float_z)
-                + matrix[2, 3]
-            )
+            fx = float(x)
+            base_x = m00 * fx + m02 * fz + m03
+            base_y = m10 * fx + m12 * fz + m13
+            base_z = m20 * fx + m22 * fz + m23
             for y in range(ny):
+                fy = float(y)
+                coordinate_x = base_x + m01 * fy
+                coordinate_y = base_y + m11 * fy
+                coordinate_z = base_z + m21 * fy
                 coordinate_valid = (
-                    coordinate_x + np.float32(1.0e-8) >= 0.0
-                    and coordinate_x <= np.float32(nx - 1) + np.float32(1.0e-8)
-                    and coordinate_y + np.float32(1.0e-8) >= 0.0
-                    and coordinate_y <= np.float32(ny - 1) + np.float32(1.0e-8)
-                    and coordinate_z + np.float32(1.0e-8) >= 0.0
-                    and coordinate_z <= np.float32(nz - 1) + np.float32(1.0e-8)
+                    -tol <= coordinate_x <= (nx - 1) + tol
+                    and -tol <= coordinate_y <= (ny - 1) + tol
+                    and -tol <= coordinate_z <= (nz - 1) + tol
                 )
-                rounded_x = int(coordinate_x + np.float32(0.5))
-                rounded_y = int(coordinate_y + np.float32(0.5))
-                rounded_z = int(coordinate_z + np.float32(0.5))
+                rounded_x = int(coordinate_x + 0.5)
+                rounded_y = int(coordinate_y + 0.5)
+                rounded_z = int(coordinate_z + 0.5)
                 start_x = rounded_x - (1 if rounded_x < coordinate_x else 2)
                 start_y = rounded_y - (1 if rounded_y < coordinate_y else 2)
                 start_z = rounded_z - (1 if rounded_z < coordinate_z else 2)
+                for k in range(4):
+                    tx = start_x + k
+                    wx[k] = _cubic_weight(coordinate_x - tx)
+                    tx %= 2 * nx
+                    ix[k] = 2 * nx - 1 - tx if tx >= nx else tx
+                    ty = start_y + k
+                    wy[k] = _cubic_weight(coordinate_y - ty)
+                    ty %= 2 * ny
+                    iy[k] = 2 * ny - 1 - ty if ty >= ny else ty
+                    tz = start_z + k
+                    wz[k] = _cubic_weight(coordinate_z - tz)
+                    tz %= 2 * nz
+                    iz[k] = 2 * nz - 1 - tz if tz >= nz else tz
                 value = 0.0
-                for offset_z in range(4):
-                    index_z = start_z + offset_z
-                    weight_z = _cubic_weight(coordinate_z - index_z)
-                    index_z %= 2 * nz
-                    if index_z >= nz:
-                        index_z = 2 * nz - 1 - index_z
-                    for offset_y in range(4):
-                        index_y = start_y + offset_y
-                        weight_y = _cubic_weight(coordinate_y - index_y)
-                        index_y %= 2 * ny
-                        if index_y >= ny:
-                            index_y = 2 * ny - 1 - index_y
-                        weight_zy = weight_z * weight_y
-                        for offset_x in range(4):
-                            index_x = start_x + offset_x
-                            weight_x = _cubic_weight(coordinate_x - index_x)
-                            index_x %= 2 * nx
-                            if index_x >= nx:
-                                index_x = 2 * nx - 1 - index_x
-                            value += (
-                                coefficients[index_x, index_y, index_z]
-                                * weight_x
-                                * weight_zy
-                            )
+                for oz in range(4):
+                    kz = iz[oz]
+                    vz = 0.0
+                    for oy in range(4):
+                        ky = iy[oy]
+                        vy = 0.0
+                        for ox in range(4):
+                            vy += float(coefficients[ix[ox], ky, kz]) * wx[ox]
+                        vz += vy * wy[oy]
+                    value += vz * wz[oz]
                 output[x, y, z] = np.float32(value)
-                mask_coordinate_x = min(max(coordinate_x, np.float32(0.0)), nx - 1)
-                mask_coordinate_y = min(max(coordinate_y, np.float32(0.0)), ny - 1)
-                mask_coordinate_z = min(max(coordinate_z, np.float32(0.0)), nz - 1)
+                mask_coordinate_x = min(max(coordinate_x, 0.0), float(nx - 1))
+                mask_coordinate_y = min(max(coordinate_y, 0.0), float(ny - 1))
+                mask_coordinate_z = min(max(coordinate_z, 0.0), float(nz - 1))
                 low_x = int(np.floor(mask_coordinate_x))
                 low_y = int(np.floor(mask_coordinate_y))
                 low_z = int(np.floor(mask_coordinate_z))
                 high_x = min(low_x + 1, nx - 1)
                 high_y = min(low_y + 1, ny - 1)
                 high_z = min(low_z + 1, nz - 1)
-                remainder_x = np.float32(mask_coordinate_x - low_x)
-                remainder_y = np.float32(mask_coordinate_y - low_y)
-                remainder_z = np.float32(mask_coordinate_z - low_z)
-                low_xy = np.float32(
-                    joint_mask[low_x, low_y, low_z]
-                    * (np.float32(1.0) - remainder_x)
-                    + joint_mask[high_x, low_y, low_z] * remainder_x
+                rx = mask_coordinate_x - float(low_x)
+                ry = mask_coordinate_y - float(low_y)
+                rz = mask_coordinate_z - float(low_z)
+                omx = 1.0 - rx
+                omy = 1.0 - ry
+                low_xy = (
+                    float(joint_mask[low_x, low_y, low_z]) * omx
+                    + float(joint_mask[high_x, low_y, low_z]) * rx
                 )
-                high_xy = np.float32(
-                    joint_mask[low_x, high_y, low_z]
-                    * (np.float32(1.0) - remainder_x)
-                    + joint_mask[high_x, high_y, low_z] * remainder_x
+                high_xy = (
+                    float(joint_mask[low_x, high_y, low_z]) * omx
+                    + float(joint_mask[high_x, high_y, low_z]) * rx
                 )
-                low_xyz = np.float32(
-                    low_xy * (np.float32(1.0) - remainder_y)
-                    + high_xy * remainder_y
+                low_xyz = low_xy * omy + high_xy * ry
+                low_xy = (
+                    float(joint_mask[low_x, low_y, high_z]) * omx
+                    + float(joint_mask[high_x, low_y, high_z]) * rx
                 )
-                low_xy = np.float32(
-                    joint_mask[low_x, low_y, high_z]
-                    * (np.float32(1.0) - remainder_x)
-                    + joint_mask[high_x, low_y, high_z] * remainder_x
+                high_xy = (
+                    float(joint_mask[low_x, high_y, high_z]) * omx
+                    + float(joint_mask[high_x, high_y, high_z]) * rx
                 )
-                high_xy = np.float32(
-                    joint_mask[low_x, high_y, high_z]
-                    * (np.float32(1.0) - remainder_x)
-                    + joint_mask[high_x, high_y, high_z] * remainder_x
-                )
-                high_xyz = np.float32(
-                    low_xy * (np.float32(1.0) - remainder_y)
-                    + high_xy * remainder_y
-                )
+                high_xyz = low_xy * omy + high_xy * ry
                 output_mask[x, y, z] = np.float32(
-                    (
-                        low_xyz * (np.float32(1.0) - remainder_z)
-                        + high_xyz * remainder_z
-                    )
-                    * np.float32(coordinate_valid)
+                    (low_xyz * (1.0 - rz) + high_xyz * rz)
+                    if coordinate_valid
+                    else 0.0
                 )
-                coordinate_x = np.float32(coordinate_x + matrix[0, 1])
-                coordinate_y = np.float32(coordinate_y + matrix[1, 1])
-                coordinate_z = np.float32(coordinate_z + matrix[2, 1])
     return output, output_mask
 
 
-@njit(cache=True, parallel=True, nogil=True)
+@njit(cache=True, parallel=True, nogil=True, fastmath=False)
 def _sample_eddy_cubic_warp_fsl_order(
     coefficients: np.ndarray,
     displacement_mm: np.ndarray,
@@ -596,12 +581,16 @@ def _sample_eddy_cubic_warp_fsl_order(
     np.ndarray,
     np.ndarray,
 ]:
-    """Apply ``raw_general_transform`` in its float z/y/x loop order."""
+    """Warp using precomputed 1D cubic B-spline weights (12 evals vs 84) in float64."""
 
     source_nx, source_ny, source_nz = coefficients.shape
     nx, ny, nz = displacement_mm.shape
-    affine = affine_to_mm.astype(np.float32)
-    source_map = mm_to_source_voxels.astype(np.float32)
+    a00, a01, a02, a03 = affine_to_mm[0, 0], affine_to_mm[0, 1], affine_to_mm[0, 2], affine_to_mm[0, 3]
+    a10, a11, a12, a13 = affine_to_mm[1, 0], affine_to_mm[1, 1], affine_to_mm[1, 2], affine_to_mm[1, 3]
+    a20, a21, a22, a23 = affine_to_mm[2, 0], affine_to_mm[2, 1], affine_to_mm[2, 2], affine_to_mm[2, 3]
+    s00, s01, s02, s03 = mm_to_source_voxels[0, 0], mm_to_source_voxels[0, 1], mm_to_source_voxels[0, 2], mm_to_source_voxels[0, 3]
+    s10, s11, s12, s13 = mm_to_source_voxels[1, 0], mm_to_source_voxels[1, 1], mm_to_source_voxels[1, 2], mm_to_source_voxels[1, 3]
+    s20, s21, s22, s23 = mm_to_source_voxels[2, 0], mm_to_source_voxels[2, 1], mm_to_source_voxels[2, 2], mm_to_source_voxels[2, 3]
     values = np.empty((nx, ny, nz), dtype=np.float32)
     derivative_x = np.empty_like(values)
     derivative_y = np.empty_like(values)
@@ -609,269 +598,198 @@ def _sample_eddy_cubic_warp_fsl_order(
     mask = np.empty((nx, ny, nz), dtype=np.uint8)
     coordinates = np.empty((nx, ny, nz, 3), dtype=np.float32)
     for z in prange(nz):
-        float_z = np.float32(z)
+        wx = np.empty(4, dtype=np.float64)
+        dwx = np.empty(4, dtype=np.float64)
+        wy = np.empty(4, dtype=np.float64)
+        dwy = np.empty(4, dtype=np.float64)
+        wz = np.empty(4, dtype=np.float64)
+        dwz = np.empty(4, dtype=np.float64)
+        ix = np.empty(4, dtype=np.int64)
+        iy = np.empty(4, dtype=np.int64)
+        iz = np.empty(4, dtype=np.int64)
         for y in range(ny):
-            float_y = np.float32(y)
             for x in range(nx):
-                float_x = np.float32(x)
-                mm_x = np.float32(
-                    np.float32(
-                        np.float32(
-                            affine[0, 0] * float_x + affine[0, 1] * float_y
-                        )
-                        + affine[0, 2] * float_z
-                    )
-                    + affine[0, 3]
-                )
-                mm_y = np.float32(
-                    np.float32(
-                        np.float32(
-                            affine[1, 0] * float_x + affine[1, 1] * float_y
-                        )
-                        + affine[1, 2] * float_z
-                    )
-                    + affine[1, 3]
-                )
-                mm_z = np.float32(
-                    np.float32(
-                        np.float32(
-                            affine[2, 0] * float_x + affine[2, 1] * float_y
-                        )
-                        + affine[2, 2] * float_z
-                    )
-                    + affine[2, 3]
-                )
+                mm_x = a00 * x + a01 * y + a02 * z + a03
+                mm_y = a10 * x + a11 * y + a12 * z + a13
+                mm_z = a20 * x + a21 * y + a22 * z + a23
+                disp = float(displacement_mm[x, y, z])
                 if phase_encoding_axis == 0:
-                    mm_x = np.float32(mm_x + displacement_mm[x, y, z])
+                    mm_x += disp
                 elif phase_encoding_axis == 1:
-                    mm_y = np.float32(mm_y + displacement_mm[x, y, z])
+                    mm_y += disp
                 else:
-                    mm_z = np.float32(mm_z + displacement_mm[x, y, z])
-                coordinate_x = np.float32(
-                    np.float32(
-                        np.float32(source_map[0, 0] * mm_x + source_map[0, 1] * mm_y)
-                        + source_map[0, 2] * mm_z
-                    )
-                    + source_map[0, 3]
+                    mm_z += disp
+                cx = s00 * mm_x + s01 * mm_y + s02 * mm_z + s03
+                cy = s10 * mm_x + s11 * mm_y + s12 * mm_z + s13
+                cz = s20 * mm_x + s21 * mm_y + s22 * mm_z + s23
+                coordinates[x, y, z, 0] = np.float32(cx)
+                coordinates[x, y, z, 1] = np.float32(cy)
+                coordinates[x, y, z, 2] = np.float32(cz)
+                valid = (
+                    0.0 <= cx <= source_nx - 1
+                    and 0.0 <= cy <= source_ny - 1
+                    and 0.0 <= cz <= source_nz - 1
                 )
-                coordinate_y = np.float32(
-                    np.float32(
-                        np.float32(source_map[1, 0] * mm_x + source_map[1, 1] * mm_y)
-                        + source_map[1, 2] * mm_z
-                    )
-                    + source_map[1, 3]
-                )
-                coordinate_z = np.float32(
-                    np.float32(
-                        np.float32(source_map[2, 0] * mm_x + source_map[2, 1] * mm_y)
-                        + source_map[2, 2] * mm_z
-                    )
-                    + source_map[2, 3]
-                )
-                coordinates[x, y, z, 0] = coordinate_x
-                coordinates[x, y, z, 1] = coordinate_y
-                coordinates[x, y, z, 2] = coordinate_z
-                valid = True
-                if not 0.0 <= coordinate_x <= source_nx - 1:
-                    valid = False
-                if not 0.0 <= coordinate_y <= source_ny - 1:
-                    valid = False
-                if not 0.0 <= coordinate_z <= source_nz - 1:
-                    valid = False
-                rounded_x = int(coordinate_x + np.float32(0.5))
-                rounded_y = int(coordinate_y + np.float32(0.5))
-                rounded_z = int(coordinate_z + np.float32(0.5))
-                start_x = rounded_x - (1 if rounded_x < coordinate_x else 2)
-                start_y = rounded_y - (1 if rounded_y < coordinate_y else 2)
-                start_z = rounded_z - (1 if rounded_z < coordinate_z else 2)
+                rounded_x = int(cx + 0.5)
+                rounded_y = int(cy + 0.5)
+                rounded_z = int(cz + 0.5)
+                start_x = rounded_x - (1 if rounded_x < cx else 2)
+                start_y = rounded_y - (1 if rounded_y < cy else 2)
+                start_z = rounded_z - (1 if rounded_z < cz else 2)
+                for k in range(4):
+                    tx = start_x + k
+                    wx[k] = _cubic_weight(cx - tx)
+                    dwx[k] = _cubic_derivative_weight(cx - tx)
+                    ix[k] = tx % source_nx
+                    ty = start_y + k
+                    wy[k] = _cubic_weight(cy - ty)
+                    dwy[k] = _cubic_derivative_weight(cy - ty)
+                    iy[k] = ty % source_ny
+                    tz = start_z + k
+                    wz[k] = _cubic_weight(cz - tz)
+                    dwz[k] = _cubic_derivative_weight(cz - tz)
+                    iz[k] = tz % source_nz
                 value = 0.0
                 dx = 0.0
                 dy = 0.0
                 dz = 0.0
-                for offset_z in range(4):
-                    index_z = start_z + offset_z
-                    weight_z = _cubic_weight(coordinate_z - index_z)
-                    dweight_z = _cubic_derivative_weight(coordinate_z - index_z)
-                    wrapped_z = index_z % source_nz
-                    for offset_y in range(4):
-                        index_y = start_y + offset_y
-                        weight_y = _cubic_weight(coordinate_y - index_y)
-                        dweight_y = _cubic_derivative_weight(coordinate_y - index_y)
-                        wrapped_y = index_y % source_ny
-                        weight_zy = weight_z * weight_y
-                        for offset_x in range(4):
-                            index_x = start_x + offset_x
-                            weight_x = _cubic_weight(coordinate_x - index_x)
-                            dweight_x = _cubic_derivative_weight(coordinate_x - index_x)
-                            coefficient = coefficients[
-                                index_x % source_nx, wrapped_y, wrapped_z
-                            ]
-                            value += coefficient * weight_x * weight_zy
-                            dx += coefficient * dweight_x * weight_zy
-                            dy += coefficient * weight_x * (weight_z * dweight_y)
-                            dz += coefficient * weight_x * (dweight_z * weight_y)
-                values[x, y, z] = value
-                derivative_x[x, y, z] = dx
-                derivative_y[x, y, z] = dy
-                derivative_z[x, y, z] = dz
+                for oz in range(4):
+                    kz = iz[oz]
+                    wzv = wz[oz]
+                    dwzv = dwz[oz]
+                    vz = 0.0
+                    dxz = 0.0
+                    dyz = 0.0
+                    for oy in range(4):
+                        ky = iy[oy]
+                        wyv = wy[oy]
+                        dwyv = dwy[oy]
+                        vy = 0.0
+                        dxy = 0.0
+                        for ox in range(4):
+                            coeff = float(coefficients[ix[ox], ky, kz])
+                            vy += coeff * wx[ox]
+                            dxy += coeff * dwx[ox]
+                        vz += vy * wyv
+                        dxz += dxy * wyv
+                        dyz += vy * dwyv
+                    value += vz * wzv
+                    dx += dxz * wzv
+                    dy += dyz * wzv
+                    dz += vz * dwzv
+                values[x, y, z] = np.float32(value)
+                derivative_x[x, y, z] = np.float32(dx)
+                derivative_y[x, y, z] = np.float32(dy)
+                derivative_z[x, y, z] = np.float32(dz)
                 mask[x, y, z] = 1 if valid else 0
-    return (
-        values,
-        derivative_x,
-        derivative_y,
-        derivative_z,
-        mask,
-        coordinates,
-    )
+    return values, derivative_x, derivative_y, derivative_z, mask, coordinates
 
 
-@njit(cache=True, parallel=True, nogil=True)
+@njit(cache=True, parallel=True, nogil=True, fastmath=False)
 def _eddy_warp_coordinates_fsl_order(
     displacement_mm: np.ndarray,
     phase_encoding_axis: int,
     affine_to_mm: np.ndarray,
     mm_to_source_voxels: np.ndarray,
 ) -> np.ndarray:
-    """Evaluate only the FSL warp coordinates needed by finite differences."""
+    """Evaluate warp coordinates in float64 for finite-difference steps."""
 
     nx, ny, nz = displacement_mm.shape
-    affine = affine_to_mm.astype(np.float32)
-    source_map = mm_to_source_voxels.astype(np.float32)
+    a00, a01, a02, a03 = float(affine_to_mm[0, 0]), float(affine_to_mm[0, 1]), float(affine_to_mm[0, 2]), float(affine_to_mm[0, 3])
+    a10, a11, a12, a13 = float(affine_to_mm[1, 0]), float(affine_to_mm[1, 1]), float(affine_to_mm[1, 2]), float(affine_to_mm[1, 3])
+    a20, a21, a22, a23 = float(affine_to_mm[2, 0]), float(affine_to_mm[2, 1]), float(affine_to_mm[2, 2]), float(affine_to_mm[2, 3])
+    s00, s01, s02, s03 = float(mm_to_source_voxels[0, 0]), float(mm_to_source_voxels[0, 1]), float(mm_to_source_voxels[0, 2]), float(mm_to_source_voxels[0, 3])
+    s10, s11, s12, s13 = float(mm_to_source_voxels[1, 0]), float(mm_to_source_voxels[1, 1]), float(mm_to_source_voxels[1, 2]), float(mm_to_source_voxels[1, 3])
+    s20, s21, s22, s23 = float(mm_to_source_voxels[2, 0]), float(mm_to_source_voxels[2, 1]), float(mm_to_source_voxels[2, 2]), float(mm_to_source_voxels[2, 3])
     coordinates = np.empty((nx, ny, nz, 3), dtype=np.float32)
     for z in prange(nz):
-        float_z = np.float32(z)
+        fz = float(z)
         for y in range(ny):
-            float_y = np.float32(y)
+            fy = float(y)
             for x in range(nx):
-                float_x = np.float32(x)
-                mm_x = np.float32(
-                    np.float32(
-                        np.float32(
-                            affine[0, 0] * float_x + affine[0, 1] * float_y
-                        )
-                        + affine[0, 2] * float_z
-                    )
-                    + affine[0, 3]
-                )
-                mm_y = np.float32(
-                    np.float32(
-                        np.float32(
-                            affine[1, 0] * float_x + affine[1, 1] * float_y
-                        )
-                        + affine[1, 2] * float_z
-                    )
-                    + affine[1, 3]
-                )
-                mm_z = np.float32(
-                    np.float32(
-                        np.float32(
-                            affine[2, 0] * float_x + affine[2, 1] * float_y
-                        )
-                        + affine[2, 2] * float_z
-                    )
-                    + affine[2, 3]
-                )
+                fx = float(x)
+                mm_x = a00 * fx + a01 * fy + a02 * fz + a03
+                mm_y = a10 * fx + a11 * fy + a12 * fz + a13
+                mm_z = a20 * fx + a21 * fy + a22 * fz + a23
+                disp = float(displacement_mm[x, y, z])
                 if phase_encoding_axis == 0:
-                    mm_x = np.float32(mm_x + displacement_mm[x, y, z])
+                    mm_x += disp
                 elif phase_encoding_axis == 1:
-                    mm_y = np.float32(mm_y + displacement_mm[x, y, z])
+                    mm_y += disp
                 else:
-                    mm_z = np.float32(mm_z + displacement_mm[x, y, z])
-                coordinates[x, y, z, 0] = np.float32(
-                    np.float32(
-                        np.float32(source_map[0, 0] * mm_x + source_map[0, 1] * mm_y)
-                        + source_map[0, 2] * mm_z
-                    )
-                    + source_map[0, 3]
-                )
-                coordinates[x, y, z, 1] = np.float32(
-                    np.float32(
-                        np.float32(source_map[1, 0] * mm_x + source_map[1, 1] * mm_y)
-                        + source_map[1, 2] * mm_z
-                    )
-                    + source_map[1, 3]
-                )
-                coordinates[x, y, z, 2] = np.float32(
-                    np.float32(
-                        np.float32(source_map[2, 0] * mm_x + source_map[2, 1] * mm_y)
-                        + source_map[2, 2] * mm_z
-                    )
-                    + source_map[2, 3]
-                )
+                    mm_z += disp
+                coordinates[x, y, z, 0] = np.float32(s00 * mm_x + s01 * mm_y + s02 * mm_z + s03)
+                coordinates[x, y, z, 1] = np.float32(s10 * mm_x + s11 * mm_y + s12 * mm_z + s13)
+                coordinates[x, y, z, 2] = np.float32(s20 * mm_x + s21 * mm_y + s22 * mm_z + s23)
     return coordinates
 
 
-@njit(cache=True, parallel=True, nogil=True)
+@njit(cache=True, parallel=True, nogil=True, fastmath=False)
 def _sample_eddy_field_affine_fsl_order(
     coefficients: np.ndarray,
     pull_matrix: np.ndarray,
     phase_encoding_axis: int,
 ) -> tuple[np.ndarray, np.ndarray]:
-    """Apply FSL ``raw_affine_transform`` to an EC field in its loop order."""
+    """Apply affine cubic spline resampling to an EC field using separable 1D weights."""
 
     source_nx, source_ny, source_nz = coefficients.shape
-    matrix = pull_matrix.astype(np.float32)
+    m00, m01, m02, m03 = float(pull_matrix[0, 0]), float(pull_matrix[0, 1]), float(pull_matrix[0, 2]), float(pull_matrix[0, 3])
+    m10, m11, m12, m13 = float(pull_matrix[1, 0]), float(pull_matrix[1, 1]), float(pull_matrix[1, 2]), float(pull_matrix[1, 3])
+    m20, m21, m22, m23 = float(pull_matrix[2, 0]), float(pull_matrix[2, 1]), float(pull_matrix[2, 2]), float(pull_matrix[2, 3])
     values = np.empty(coefficients.shape, dtype=np.float32)
     mask = np.empty(coefficients.shape, dtype=np.uint8)
     for z in prange(source_nz):
-        float_z = np.float32(z)
+        wx = np.empty(4, dtype=np.float64)
+        wy = np.empty(4, dtype=np.float64)
+        wz = np.empty(4, dtype=np.float64)
+        ix = np.empty(4, dtype=np.int64)
+        iy = np.empty(4, dtype=np.int64)
+        iz = np.empty(4, dtype=np.int64)
+        fz = float(z)
         for x in range(source_nx):
-            float_x = np.float32(x)
-            coordinate_x = np.float32(
-                np.float32(
-                    matrix[0, 0] * float_x + matrix[0, 2] * float_z
-                )
-                + matrix[0, 3]
-            )
-            coordinate_y = np.float32(
-                np.float32(
-                    matrix[1, 0] * float_x + matrix[1, 2] * float_z
-                )
-                + matrix[1, 3]
-            )
-            coordinate_z = np.float32(
-                np.float32(
-                    matrix[2, 0] * float_x + matrix[2, 2] * float_z
-                )
-                + matrix[2, 3]
-            )
+            fx = float(x)
+            base_x = m00 * fx + m02 * fz + m03
+            base_y = m10 * fx + m12 * fz + m13
+            base_z = m20 * fx + m22 * fz + m23
             for y in range(source_ny):
-                valid = True
-                if not 0.0 <= coordinate_x <= source_nx - 1:
-                    valid = False
-                if not 0.0 <= coordinate_y <= source_ny - 1:
-                    valid = False
-                if not 0.0 <= coordinate_z <= source_nz - 1:
-                    valid = False
-                rounded_x = int(coordinate_x + np.float32(0.5))
-                rounded_y = int(coordinate_y + np.float32(0.5))
-                rounded_z = int(coordinate_z + np.float32(0.5))
+                fy = float(y)
+                coordinate_x = base_x + m01 * fy
+                coordinate_y = base_y + m11 * fy
+                coordinate_z = base_z + m21 * fy
+                valid = (
+                    0.0 <= coordinate_x <= source_nx - 1
+                    and 0.0 <= coordinate_y <= source_ny - 1
+                    and 0.0 <= coordinate_z <= source_nz - 1
+                )
+                rounded_x = int(coordinate_x + 0.5)
+                rounded_y = int(coordinate_y + 0.5)
+                rounded_z = int(coordinate_z + 0.5)
                 start_x = rounded_x - (1 if rounded_x < coordinate_x else 2)
                 start_y = rounded_y - (1 if rounded_y < coordinate_y else 2)
                 start_z = rounded_z - (1 if rounded_z < coordinate_z else 2)
+                for k in range(4):
+                    tx = start_x + k
+                    wx[k] = _cubic_weight(coordinate_x - tx)
+                    ix[k] = tx % source_nx
+                    ty = start_y + k
+                    wy[k] = _cubic_weight(coordinate_y - ty)
+                    iy[k] = ty % source_ny
+                    tz = start_z + k
+                    wz[k] = _cubic_weight(coordinate_z - tz)
+                    iz[k] = tz % source_nz
                 value = 0.0
-                for offset_z in range(4):
-                    index_z = start_z + offset_z
-                    weight_z = _cubic_weight(coordinate_z - index_z)
-                    wrapped_z = index_z % source_nz
-                    for offset_y in range(4):
-                        index_y = start_y + offset_y
-                        weight_y = _cubic_weight(coordinate_y - index_y)
-                        wrapped_y = index_y % source_ny
-                        weight_zy = weight_z * weight_y
-                        for offset_x in range(4):
-                            index_x = start_x + offset_x
-                            weight_x = _cubic_weight(coordinate_x - index_x)
-                            value += (
-                                coefficients[index_x % source_nx, wrapped_y, wrapped_z]
-                                * weight_x
-                                * weight_zy
-                            )
-                values[x, y, z] = value
+                for oz in range(4):
+                    kz = iz[oz]
+                    vz = 0.0
+                    for oy in range(4):
+                        ky = iy[oy]
+                        vy = 0.0
+                        for ox in range(4):
+                            vy += float(coefficients[ix[ox], ky, kz]) * wx[ox]
+                        vz += vy * wy[oy]
+                    value += vz * wz[oz]
+                values[x, y, z] = np.float32(value)
                 mask[x, y, z] = 1 if valid else 0
-                coordinate_x = np.float32(coordinate_x + matrix[0, 1])
-                coordinate_y = np.float32(coordinate_y + matrix[1, 1])
-                coordinate_z = np.float32(coordinate_z + matrix[2, 1])
     return values, mask
 
 
@@ -1069,11 +987,12 @@ def _eddy_model_to_scan_geometry(
             ),
             dtype=np.float32,
         )
-        displacement_mm = np.asarray(
-            inverse_displacement
-            * np.float32(voxel_sizes_mm[phase_encoding_axis]),
-            dtype=np.float32,
-        )
+        with np.errstate(over="ignore"):
+            displacement_mm = np.asarray(
+                inverse_displacement
+                * np.float32(voxel_sizes_mm[phase_encoding_axis]),
+                dtype=np.float32,
+            )
     mm_to_source_voxels = np.linalg.inv(sampling) @ np.linalg.inv(movement_matrix)
     coordinates = _eddy_warp_coordinates_fsl_order(
         displacement_mm,
@@ -1113,21 +1032,29 @@ def transform_eddy_scan_to_model(
     )
     sampling = np.diag((*voxel_sizes_mm, 1.0))
     field_pull = np.linalg.inv(sampling) @ movement_matrix @ sampling
-    field = np.asarray(
-        quadratic_eddy_field(source.shape, voxel_sizes_mm, quadratic_ec_parameters),
-        dtype=np.float32,
-    )
-    field_coefficients = _fsl_periodic_cubic_coefficients(field)
-    moved_field, field_mask = _sample_eddy_field_affine_fsl_order(
-        field_coefficients,
-        field_pull,
-        phase_encoding_axis,
-    )
     prepared_field = _prepared_eddy_susceptibility_field(
         susceptibility_field_hz, source.shape
     )
-    if prepared_field is not None:
-        moved_field += prepared_field.values_hz
+    if np.any(quadratic_ec_parameters != 0.0):
+        field = np.asarray(
+            quadratic_eddy_field(source.shape, voxel_sizes_mm, quadratic_ec_parameters),
+            dtype=np.float32,
+        )
+        field_coefficients = _fsl_periodic_cubic_coefficients(field)
+        moved_field, field_mask = _sample_eddy_field_affine_fsl_order(
+            field_coefficients,
+            field_pull,
+            phase_encoding_axis,
+        )
+        if prepared_field is not None:
+            moved_field += prepared_field.values_hz
+    else:
+        field_mask = np.ones(source.shape, dtype=np.uint8)
+        moved_field = (
+            prepared_field.values_hz.copy()
+            if prepared_field is not None
+            else np.zeros(source.shape, dtype=np.float32)
+        )
     scale = np.float32(phase_encoding_sign * readout_seconds)
     forward_displacement = np.asarray(scale * moved_field, dtype=np.float32)
     jacobian = np.asarray(
@@ -1214,6 +1141,10 @@ def eddy_parameter_derivatives(
     prepared_field = _prepared_eddy_susceptibility_field(
         susceptibility_field_hz, prediction.shape
     )
+    sampling = np.diag((*voxel_sizes_mm, 1.0))
+    inverse_sampling = np.linalg.inv(sampling)
+    base_moved_susceptibility: np.ndarray | None = None
+    base_susceptibility_mask: np.ndarray | None = None
     if prepared_field is None:
         base_displacement_mm, base_geometry_jacobian = (
             _eddy_inverse_displacement_geometry(
@@ -1225,8 +1156,21 @@ def eddy_parameter_derivatives(
                 readout_seconds,
             )
         )
-    sampling = np.diag((*voxel_sizes_mm, 1.0))
-    inverse_sampling = np.linalg.inv(sampling)
+    else:
+        # Cache susceptibility field once at the base movement; all 10 EC perturbations reuse it.
+        base_movement_matrix = _topup_movement_matrix(
+            movement, prediction.shape, voxel_sizes_mm
+        )
+        susceptibility_pull = (
+            inverse_sampling @ np.linalg.inv(base_movement_matrix) @ sampling
+        )
+        base_moved_susceptibility, raw_susc_mask = _sample_fsl_zeropad_cubic_affine(
+            prepared_field.interpolation_coefficients,
+            np.ones(prediction.shape, dtype=np.float32),
+            susceptibility_pull,
+        )
+        base_susceptibility_mask = np.asarray(raw_susc_mask != 0.0, dtype=np.uint8)
+        base_mm_to_source = inverse_sampling @ np.linalg.inv(base_movement_matrix)
     for parameter_index, scale in enumerate(scales[:number_of_parameters]):
         perturbed_movement = movement.copy()
         perturbed_eddy = eddy.copy()
@@ -1245,6 +1189,30 @@ def eddy_parameter_derivatives(
                 inverse_sampling @ np.linalg.inv(perturbed_matrix),
             )
             perturbed_jacobian = base_geometry_jacobian
+        elif parameter_index >= 6 and prepared_field is not None:
+            assert base_moved_susceptibility is not None and base_susceptibility_mask is not None
+            perturbed_field = (
+                quadratic_eddy_field(prediction.shape, voxel_sizes_mm, perturbed_eddy).astype(
+                    np.float32
+                )
+                + base_moved_susceptibility
+            )
+            fwd = np.asarray(
+                phase_encoding_sign * readout_seconds * perturbed_field, dtype=np.float32
+            )
+            inv_disp, _ = invert_eddy_displacement(
+                fwd, phase_encoding_axis, base_susceptibility_mask
+            )
+            perturbed_jacobian = np.asarray(
+                1.0 + _mirror_cubic_grid_derivative(inv_disp, phase_encoding_axis),
+                dtype=np.float32,
+            )
+            disp_mm = np.asarray(
+                inv_disp * voxel_sizes_mm[phase_encoding_axis], dtype=np.float32
+            )
+            perturbed_coordinates = _eddy_warp_coordinates_fsl_order(
+                disp_mm, phase_encoding_axis, sampling, base_mm_to_source
+            )
         else:
             perturbed_coordinates, perturbed_jacobian = (
                 _eddy_model_to_scan_geometry(

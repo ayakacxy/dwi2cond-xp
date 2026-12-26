@@ -1,4 +1,4 @@
-"""核对并发文件的压缩预算、完整字节和失败时的发布边界。"""
+"""Verify compression budgets, exact bytes, and publish boundaries for concurrent NIfTI writes."""
 
 from concurrent.futures import ThreadPoolExecutor
 import gzip
@@ -111,7 +111,7 @@ def test_small_and_uncompressed_outputs_keep_nibabel_path(tmp_path, monkeypatch)
 
 
 def test_compression_stream_seek_preserves_position_and_zero_padding(monkeypatch):
-    """前进定位补零，非法定位不允许改动已接收的字节。"""
+    """Forward seeks zero-fill while invalid seeks leave previously accepted bytes untouched."""
     monkeypatch.setattr(_nifti_io, "_GZIP_BLOCK_BYTES", 4)
     output = io.BytesIO()
     with _nifti_io.NiftiWriter(2) as writer:
@@ -129,7 +129,7 @@ def test_compression_stream_seek_preserves_position_and_zero_padding(monkeypatch
 
 
 def test_submit_failure_returns_compression_slot_and_can_recover(monkeypatch):
-    """执行器拒绝提交后恢复预算，随后同一个流仍可压缩原始缓冲。"""
+    """Recover the budget after executor rejection so the same stream remains usable."""
     output = io.BytesIO()
     with _nifti_io.NiftiWriter(2) as writer:
         sink = _nifti_io._GzipSink(writer, output)
@@ -153,7 +153,7 @@ def test_submit_failure_returns_compression_slot_and_can_recover(monkeypatch):
 
 
 def test_stream_without_pending_blocks_waits_for_other_file_budget():
-    """另一文件占满预算时等待其写出，不追加压缩任务或丢失数据。"""
+    """Wait when another file holds the full budget without queueing extra tasks or losing data."""
     waited = Event()
     first_output, second_output = io.BytesIO(), io.BytesIO()
     with _nifti_io.NiftiWriter(1) as writer:
@@ -193,7 +193,7 @@ def test_writer_rejects_nonpositive_worker_budget(workers):
 
 
 def test_save_nifti_delegation_and_owned_writer_produce_identical_data(tmp_path):
-    """共享及独立写出入口均保留 NiBabel 的完整图像字节。"""
+    """Both shared and standalone writers preserve NiBabel's exact image bytes."""
     image = _image(5)
     shared, owned = tmp_path / "shared.nii.gz", tmp_path / "owned.nii.gz"
     with _nifti_io.NiftiWriter(2) as writer:

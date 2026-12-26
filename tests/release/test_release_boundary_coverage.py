@@ -1,4 +1,4 @@
-"""核验发布新增配置、文件竞态及下游消费前的失败边界。"""
+"""Verify release options, file races, and pre-consumer failure boundaries."""
 
 from __future__ import annotations
 
@@ -18,14 +18,14 @@ from dwi2cond_xp.preprocessing.workflows import dwi2cond as workflow
 
 
 def _save_nifti(path: Path, values: np.ndarray) -> None:
-    """仅创建测试自己的合成体数据，保留有效空间 header。"""
+    """Create a synthetic test volume with a valid spatial header."""
 
     path.parent.mkdir(parents=True, exist_ok=True)
     nib.save(nib.Nifti1Image(values, np.eye(4)), path)
 
 
 def _make_subject(directory: Path) -> Path:
-    """创建用于参数预检的最小合成 CHARM 目录，不执行 FEM。"""
+    """Create a minimal synthetic CHARM directory for preflight checks without running FEM."""
 
     subject = directory / "m2m_boundary"
     values = np.ones((2, 3, 4), dtype=np.float32)
@@ -47,7 +47,7 @@ def _make_subject(directory: Path) -> Path:
 def test_scalar_builders_reject_invalid_eigensystem_before_tensor_use(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, builder,
 ) -> None:
-    """标量模式同样必须拒绝未知特征分解模式，且不创建输出。"""
+    """Scalar mode must also reject unknown eigendecomposition modes without creating outputs."""
 
     simnibs = ModuleType("simnibs")
     simnibs.__version__ = "4.6.0"
@@ -74,7 +74,7 @@ def test_scalar_builders_reject_invalid_eigensystem_before_tensor_use(
 def test_scalar_runners_reject_invalid_eigensystem_before_attempt_directory(
     tmp_path: Path, runner,
 ) -> None:
-    """真实输入预检通过后，无效模式仍必须在发布事务开始之前报错。"""
+    """Invalid modes must fail before publishing begins even when real inputs pass preflight."""
 
     subject = _make_subject(tmp_path)
     output = tmp_path / "output"
@@ -87,7 +87,7 @@ def test_scalar_runners_reject_invalid_eigensystem_before_attempt_directory(
 def test_file_fingerprint_rejects_real_mutation_during_hash(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """哈希读取后实际替换输入，不能把旧摘要与新元数据组合成可复用指纹。"""
+    """Replacing an input after hashing must never pair an old digest with new metadata."""
 
     source = tmp_path / "input.txt"
     source.write_bytes(b"original")
@@ -132,7 +132,7 @@ def test_pipeline_runner_rejects_invalid_worker_budget(tmp_path: Path, workers) 
 def test_workflow_rejects_invalid_or_unused_geometry_modes(
     tmp_path: Path, setting: str, value: str, message: str,
 ) -> None:
-    """不读取或创建计算产物，先拒绝未知或当前分支不消费的坐标选项。"""
+    """Reject unknown or unconsumed coordinate options before reading or creating artifacts."""
 
     config = workflow.Dwi2CondPipelineConfig(
         data=None, bvals=None, bvecs=None,
@@ -149,7 +149,7 @@ def test_workflow_rejects_invalid_or_unused_geometry_modes(
 def test_prefit_import_rejects_nonfinite_tensor_before_decomposition(
     tmp_path: Path, component_mode: str,
 ) -> None:
-    """实际重排后的非有限张量不能继续产生 FA、有效性掩膜或完成报告。"""
+    """Non-finite reoriented tensors must not produce FA, valid masks, or completion reports."""
 
     source = tmp_path / "tensor.nii.gz"
     values = np.zeros((2, 3, 4, 6), dtype=np.float32)
@@ -168,7 +168,7 @@ def test_prefit_import_rejects_nonfinite_tensor_before_decomposition(
 def test_prefit_import_defensively_rejects_malformed_producer_output(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """故障注入重排函数的错误产物，检查独立形状防线；不标记导入成功。"""
+    """Fault-inject a malformed reoriented output to verify the shape guard."""
 
     source = tmp_path / "tensor.nii.gz"
     _save_nifti(source, np.zeros((2, 3, 4, 6), dtype=np.float32))
@@ -201,7 +201,7 @@ def test_topup_eddy_rejects_unknown_component_mode_before_image_io(tmp_path: Pat
 def test_eddy_field_is_tracked_as_stage_input_output_and_passed_to_consumer(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """检查真实合成外部 Hz 场的依赖与参数传递，在求解入口明确停止。"""
+    """Verify external Hz field dependencies and arguments, stopping before solving."""
 
     subject = _make_subject(tmp_path)
     dwi = tmp_path / "dwi.nii.gz"
@@ -223,7 +223,7 @@ def test_eddy_field_is_tracked_as_stage_input_output_and_passed_to_consumer(
     )
 
     class ConsumerBoundary(RuntimeError):
-        """刻意在昂贵求解之前停止，不伪造已完成的科学产物。"""
+        """Stop intentionally before the expensive solve without fabricating artifacts."""
 
     def check_consumer(data, _bvals, _bvecs, input_mask, output, **kwargs):
         assert data == dwi
@@ -253,7 +253,7 @@ def test_eddy_field_is_tracked_as_stage_input_output_and_passed_to_consumer(
 def test_nomoco_reuse_binds_prepared_gradient_deviation_to_producer_dependency(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """实际配置中的 grad-dev 必须同时绑定准备产物及其生产者，避免错误缓存复用。"""
+    """Active grad-dev inputs must bind both prepared outputs and producers to prevent stale cache reuse."""
 
     subject = _make_subject(tmp_path)
     dwi = tmp_path / "dwi.nii.gz"
@@ -271,7 +271,7 @@ def test_nomoco_reuse_binds_prepared_gradient_deviation_to_producer_dependency(
     )
 
     class DagBoundary(RuntimeError):
-        """检查完依赖即停止，避免用假拟合结果代替科学运行。"""
+        """Stop after dependency checks without fabricating fit outputs."""
 
     def inspect_dag(_runner, stages):
         producer = next(stage for stage in stages if stage.name == "fit_raw_dti_qa")
