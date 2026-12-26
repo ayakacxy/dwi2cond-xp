@@ -107,6 +107,7 @@ Scientific baseline `29f98a4`.
 
 The v0.1.0–v0.3.0 tags were republished on 2026-08-29 to update documentation and metadata, and the v0.3.0 tag was updated on 2026-08-30 following the fourth algorithm review. All audit reports, remediation records, and tagged baselines are retained in the repository.
 
+[0.6.0]: https://github.com/ayakacxy/dwi2cond-xp/releases/tag/v0.6.0
 [0.5.0]: https://github.com/ayakacxy/dwi2cond-xp/releases/tag/v0.5.0
 [0.4.0]: https://github.com/ayakacxy/dwi2cond-xp/releases/tag/v0.4.0
 [0.3.0]: https://github.com/ayakacxy/dwi2cond-xp/releases/tag/v0.3.0

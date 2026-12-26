@@ -107,6 +107,7 @@
 
 v0.1.0–v0.3.0 标签于 2026-08-29 重新发布以更新文档和元数据，v0.3.0 标签于 2026-08-30 在第四轮复核后更新。所有审计报告、整改记录及标签基线均保留在仓库中。
 
+[0.6.0]: https://github.com/ayakacxy/dwi2cond-xp/releases/tag/v0.6.0
 [0.5.0]: https://github.com/ayakacxy/dwi2cond-xp/releases/tag/v0.5.0
 [0.4.0]: https://github.com/ayakacxy/dwi2cond-xp/releases/tag/v0.4.0
 [0.3.0]: https://github.com/ayakacxy/dwi2cond-xp/releases/tag/v0.3.0
